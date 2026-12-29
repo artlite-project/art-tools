@@ -807,6 +807,19 @@ def cascade_capacity(r: Report) -> None:
 
 
 @part
+def cascade_edge(r: Report) -> None:
+    """At the edge of the array a cascade has no room for a word: the first send of a core of the lowest row to the south, or of the last column to the east, waits for
+    ever."""
+    start = [*HEAD, *ENABLE, movx("r6", 0), 2, store("r6"), movx("p0", DM), 8]
+    counted = lambda move: program([*start, *[x for _ in range(4) for x in (move, 20, inc("r6"), 2, I("ST_dms_sts_idx_imm", src="r6", ptr="p0", imm=0))]])
+    for way, setup, last in (("south", CASCADE, lambda k: k % 4 == 0), ("east", WEST_EAST, lambda k: k // 4 == 7)):
+        for what, move, room in (("sends", send(), 2), ("receives", receive(), 0)):
+            out = cores([counted(move)] * 32, setup, out_len=64, cycles=1 << 12)
+            r.arrays(f"to the {way}, all cores only do {what}: {what} that complete", out[:, 0], np.array([0 if last(k) else room for k in range(32)], np.uint32),
+                     lambda k: f"core {k}")
+
+
+@part
 def cascade_reset(r: Report) -> None:
     """A reset of both cores empties the cascade link between them, and a new hardware context finds it empty."""
     def word(v: int) -> list:

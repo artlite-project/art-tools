@@ -11,6 +11,7 @@ from ...isa import I
 from ...npu.rig import CORES, DM, Rig
 from ..code import COUNTER, END, WAYS, assemble, movx, neighbour
 from ..report import Report, part
+from .events import counting, counts
 
 IDLE = assemble([1, *END])
 BUNDLES = 256  # accesses of a straight measurement
@@ -115,6 +116,57 @@ def ports(r: Report) -> None:
             r.arrays(f"one load into the {a} neighbour's memory, one into the {b} one's: stall cycles", got[pick], np.zeros(len(pick), np.int32), lambda i, p=pick: f"core {p[i]}")
         own = run_loads(rig, {k: timed(both, {"p0": DM + 0x4000, "p1": DM + 0xC000}, n) for k in range(len(CORES))})
         r.arrays(f"two loads from two regions of the own memory: stall cycles of {n} bundles", own, np.zeros(len(CORES), np.int32), lambda i: f"core {i}")
+
+
+@part
+def load_beside_store(r: Report) -> None:
+    """A load and a store of one bundle into the same neighbour's memory cost a stall cycle only if they use one bank, as in the own memory: the store does not need
+    the port of the loads."""
+    n = r.pick(BUNDLES, 64)
+    wide = [I("VLDA_dmx_lda_x_idx_imm", dst="x4", ptr="p0", imm=0), I("VST_dmx_sts_x_idx_imm", src="x0", ptr="p1", imm=0)]
+    narrow = [I("VLDA_dmw_lda_w_idx_imm", dst="wl4", ptr="p0", imm=0), I("VST_dmw_sts_w_idx_imm", src="wl0", ptr="p1", imm=0)]
+    three = [*wide, I("VLDB_dmx_ldb_x_idx_imm", dst="x5", ptr="p2", imm=0)]
+    with Rig() as rig:
+        for way, (base, _, _) in WAYS.items():
+            use = [(k, k) for k in range(len(CORES))] if way == "own" else pairs(way)
+            cases = {"64 bytes each, in two regions": (wide, (0x4000, 0xC000), 0), "64 bytes each, in one region": (wide, (0x4000, 0x4040), n),
+                     "32 bytes each, in the two banks of a region": (narrow, (0x4000, 0x4020), 0), "32 bytes each, in one bank": (narrow, (0x4000, 0x4040), n),
+                     "two loads and a store in three regions": (three, (0x4000, 0xC000, 0x8000), 0 if way == "own" else n)}
+            for what, (body, offsets, stalls) in cases.items():
+                got = run_loads(rig, {k: timed(body, {f"p{i}": base + a for i, a in enumerate(offsets)}, n) for k, _ in use})
+                r.arrays(f"{way}, a load and a store, {what}: stall cycles of {n} bundles", np.array([got[k] for k, _ in use]), np.full(len(use), stalls),
+                         lambda i, use=use: f"core {use[i][0]}")
+
+
+FILL = {"ptr_out": "p0", "fifo_reg_out": "lf0", "pos_out": "r24", "ptr": "p0", "fifo_reg": "lf0", "pos": "r24"}
+
+
+@part
+def fifo_addresses(r: Report) -> None:
+    """The loads and stores of the FIFOs use bits 17:0 of their pointer as all others do: outside of 0x40000..0x7FFFF they work on the memory that these name, and
+    each access raises event 60."""
+    start, line, words = 0x28, 0x4000, 124  # a stream that begins inside of a line
+    data = r.rng().integers(1, 256, (len(CORES), 0x5000), np.uint8)
+    data[:, :line] = 0
+    vst = lambda src, imm: I("VST_dmx_sts_x_idx_imm", src=src, ptr="p7", imm=imm)
+    load = lambda dst, imm: I("VLDA_dmx_lda_x_idx_imm", dst=dst, ptr="p3", imm=imm)
+    with Rig() as rig:
+        for top, (way, (base, _, _)) in itertools.product((1, 0, 2, 3), WAYS.items()):  # (bits 19:18 of the address)
+            use = [(k, k if way == "own" else n) for k in range(len(CORES)) if (n := neighbour(k, way) if way != "own" else k) is not None]
+            at = top << 18 | base & 0x30000
+            codes = {f"v{slot.lower()}.fill and .pop": assemble([movx("p7", DM), movx("p0", at + line + start), movx("r24", 0), 8, I(f"V{slot}_FILL_512", **FILL),
+                                                               *[I(f"V{slot}_POP_512_normal_pop", dst=x, **FILL) for x in ("x1", "x2")], 10, vst("x1", 0), vst("x2", 64),
+                                                               *END]) for slot in ("LDA", "LDB")}
+            codes["vst.push and .flush"] = assemble([movx("p3", DM + line), movx("p2", at + start), movx("r26", 0), 8, load("x1", 0), load("x2", 64), 10,
+                                                     *[I("VST_PUSH_512", src=x) for x in ("x1", "x2")], I("VST_FLUSH_512_normal_flush"), *END])
+            for what, code in codes.items():
+                out = rig.run(only({k: code for k, _ in use}), data, out_len=0x100, cycles=1 << 12, setup=counting([("DM_ADDRESS_OUT_OF_RANGE", "load", "store", "event 0")] * 32))
+                times = counts(rig)[[k for k, _ in use], 0]
+                loads = what[1] == "l"
+                got = np.stack([out[k, :words] if loads else out[n, start:start + words] for k, n in use])
+                want = np.stack([data[n, line + start:line + start + words] if loads else data[k, line:line + words] for k, n in use])
+                r.arrays(f"{what} from {at:#x} on ({way}): the bytes of the stream", got, want, lambda i, use=use: f"core {use[i][0]}")
+                r.arrays(f"{what} from {at:#x} on ({way}): events 60 of its three accesses", times, np.full(len(use), 0 if top == 1 else 3), lambda i, use=use: f"core {use[i][0]}")
 
 
 @part

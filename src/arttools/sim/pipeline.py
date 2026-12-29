@@ -40,7 +40,7 @@ import numpy as np
 from numpy.typing import DTypeLike
 
 from .. import isa
-from ..isa.state import BLOCK, OFF, get, pieces
+from ..isa.state import BLOCK, OFF, get, pieces, put
 from . import integer_formats
 from .arbiter import UNIT, Banks, bank, touched
 from .control_flow import ADDRESS, AGU_FILES, AGU_MOVES, AGU_STORES, CONDITIONAL, REGISTER_JUMPS, TAKEN_JUMPS, Sequencer, agu_bus, change_of, jump_taken
@@ -52,13 +52,14 @@ from .streams import Ports, expand
 from .write_ports import BANKS, Port, accumulator_read, from_lanes, meet, port, x_lanes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from .linked import Cascade, Loopback
     from .tile import ControlPort, Tile
 
 DM, TIMER_LOW = 0x70000, 0x340F8
 LOAD_AT, STORE_AT, PART_AT, LATE_AT = 5, 5, 8, 4
+MEMORY = ("load", "store", "part")  # what of an instruction happens in the data memory
 X_SOURCE, ACC_SOURCE = re.compile(r"(x|w[lh]|y|ex|ey|qx|qy|qex|qey)\d+"), re.compile(r"(bm..|cm.)\d")
 # (unit, the instructions that use it late, those that use it early, by how many cycles)
 SHARED_UNITS = (
@@ -214,6 +215,7 @@ class Flight:
         self.frozen: list[np.ndarray] | None = None
         self.taken: Flight | None = None  # a later instruction that uses this one's conversion unit in the same cycle
         self.over: Flight | None = None  # the earlier one of such a pair
+        self.shares: Callable[[View], None] | None = None  # what a paddxm and an access of the lda slot do to each other's result (``_address_unit``)
         self.mv_bus, self.conv = core.mv_bus, core.conv if ins.name == "VCONV_bfp16ebs16_last" else None  # (what the readers of ``data_path.py`` see)
         flags = isa.INS[ins.name].get("flags", [])
         self.tile = "_TM_" in ins.name  # (the tile's registers, not the memory: done at the issue)
@@ -308,6 +310,8 @@ class Flight:
                 return v
             if self.over:
                 _overflow(self, v)
+            if self.shares:
+                self.shares(v)
             self.res = v
         return self.res
 
@@ -386,6 +390,43 @@ def _fixed_together(f: Flight, v: View) -> None:
     v.s[:, o:o + 4] = 0
 
 
+def _address_unit(stack: Flight, access: Flight) -> None:
+    """``paddxm`` steps sp in the address unit of the lda slot. Beside an access of that slot with a pointer (or a ``padda``), one pointer is there for both: the
+    OR of the two. An access that steps its pointer by a modifier has one step too: the OR of two immediates, or of an immediate and m; of two m registers the
+    ``paddxm``'s, but the access's in a 3D form. The steps by dj inside of a dimension stay. Both registers then get the one sum; a pop adds its bytes to
+    its pointer before the OR. Any other access (an offset, a fill, a plain pop) only uses the pointer, and both registers get their own."""
+    i, ops = access.ins, access.ins.ops
+    ptr, sp = str(ops["ptr"]), stack.sp.copy()
+    own = get(access.s, ptr, np.uint32).astype(np.int64)
+    put(access.s, ptr, (own | sp).astype(np.uint32))
+    if "ptr_out" not in ops or not ("mod" in ops or "imm" in ops):
+        def alone(v: View) -> None:
+            if "ptr_out" in ops:
+                put(v.s, ptr, (get(v.s, ptr, np.uint32).astype(np.int64) - (own | sp) + own & ADDRESS).astype(np.uint32))
+        access.shares = alone
+        return
+    signed = lambda reg: get(access.s, reg, np.int32).astype(np.int64)
+    m = "mod" in stack.ins.ops
+    step = signed(str(stack.ins.ops["mod"])) if m else stack.ins.imm
+    if "imm" in ops:
+        i.imm = i.imm | step  # ty: ignore[invalid-assignment]
+    elif not (m and "_3D" in i.name):
+        k = f"m{str(ops['mod'])[1]}"
+        put(access.s, k, np.asarray(step if m else signed(k) | step, np.int32))
+
+    if "_POP_" in i.name:  # (its bytes are added before the OR)
+        size = int(i.name.split("_")[2]) // 8
+        late = (own + size | sp) - ((own | sp) + size)
+
+        def popped(v: View) -> None:
+            put(v.s, ptr, (get(v.s, ptr, np.uint32).astype(np.int64) + late & ADDRESS).astype(np.uint32))
+        access.shares = popped
+
+    def both(v: View) -> None:
+        v.sp = get(access.result().s, ptr, np.uint32).astype(np.int64)
+    stack.shares = both
+
+
 class Core:
     def __init__(self, program: bytes, dm: np.ndarray, *, state: np.ndarray | None = None, banks: np.ndarray | int = 0, model: Tile | None = None):
         """banks: the states of the data memory's arbiters at the start ([n, 8] or one for all: 0, 1, 2). model: a ``tile.Tile``."""
@@ -424,6 +465,7 @@ class Core:
         self.links: dict[str, Cascade | Loopback | ControlPort] = {}  # the ends of its links: "ss", "ms", "scd", "mcd" (linked.py)
         self.waited = np.zeros(self.n, np.int64)  # cycles it stood still for them
         self.waited_then = self.waited  # when the last bundle was issued
+        self.stood = 0  # cycles of the present wait in which the memory went on
         self.head: tuple[np.ndarray, np.ndarray] = np.zeros(self.n, np.uint32), np.zeros(self.n, np.uint32)  # the word last at the head of the stream input, its TLAST
         self.place = np.zeros(self.n, np.int64)  # 16 * the core's number (``rig.CORES``): the headers hold the tile
         self.fetched: tuple[int, list[isa.I]] | None = None
@@ -473,13 +515,7 @@ class Core:
                 self.s[:, OFF[r][0]:OFF[r][0] + 4] = np.full((self.n, 1), v, np.uint32).view(np.uint8)
                 self.shown[r] = v
         due = self.agenda.pop(t, [])
-        parts = sorted((f for f, what, _ in due if what == "part"), key=lambda f: f.partial)
-        if parts and parts[-1].partial:
-            self.part = parts[-1].result().raw
-            if not parts[0].partial:
-                parts[-1].place = parts[0].result().raw
-        if any(what in ("load", "store") for _, what, _ in due):
-            self._memory(due)
+        self._accesses(due)
         for f in self.counters:  # (a bank conflict of these accesses held back the last bundle, a wait for a link did not; lda.tm looks at the
             if f.t + 1 + f.tile == t:  # timer a cycle after that)
                 f.clock, f.res = self.clock - np.uint64(t - f.t) - (self.waited - self.waited_then).astype(np.uint64), None
@@ -531,6 +567,10 @@ class Core:
                     later += [f for w, _ in evs if w == "sequence"]
                 else:
                     self.agenda.setdefault(at, []).extend((f, w, r) for w, r in evs)
+        stack = next((f for f in flights if f.ins.name.startswith("PADDXM")), None)
+        access = next((f for f in flights if f.slot == "lda" and "ptr" in f.ins.ops), None)
+        if stack and access:
+            _address_unit(stack, access)
         self._shared_reads(ins, flights, [(f, r) for f, what, r in due if what == "read" and r is not None])
         tile = [f for f in flights if f.tile]
         for f in tile:
@@ -551,6 +591,33 @@ class Core:
         self.issued += 1
         if self.model is not None:
             self.model.check()
+
+    def _accesses(self, due: list[tuple[Flight, str, Role | None]]) -> None:
+        """What of ``due`` concerns the memory."""
+        parts = sorted((f for f, what, _ in due if what == "part"), key=lambda f: f.partial)
+        if parts and parts[-1].partial:
+            self.part = parts[-1].result().raw
+            if not parts[0].partial:
+                parts[-1].place = parts[0].result().raw
+        if any(what in ("load", "store") for _, what, _ in due):
+            self._memory(due)
+
+    def meanwhile(self) -> int:
+        """A cycle in which the core waits for a link before its next bundle: the accesses of this cycle use the memory as without the wait. An access whose turn
+        is more than 4 cycles after the last bundle that was issued has not left the core yet and waits with it. Returns the cycles that a bank conflict adds (the
+        same for all data sets)."""
+        t = self.time + self.stood
+        if self.stood >= LOAD_AT:
+            return 0
+        self.stood += 1
+        due = self.agenda.get(t, [])
+        go = [x for x in due if x[1] in MEMORY]
+        if not go:
+            return 0
+        self.agenda[t] = [x for x in due if x[1] not in MEMORY]
+        before = self.banks.stalls.copy()
+        self._accesses(go)
+        return self._one((self.banks.stalls - before).astype(np.int64), "bank conflicts")
 
     def _shared_reads(self, ins: list[isa.I], flights: list[Flight], late: list[tuple[Flight, Role]]) -> None:
         """Readers that meet on one read port (``data_path.py``). late: what earlier instructions read in this cycle."""

@@ -7,6 +7,7 @@ operand cycles of the documentation (``isa.cycles``) and from the pipeline simul
 from __future__ import annotations
 
 import copy
+import dataclasses
 import functools
 import itertools
 from collections import Counter, deque
@@ -17,9 +18,9 @@ from ... import isa
 from ...isa import I
 from ...isa.state import DM
 from ...npu.links import CASCADE, LOOPBACK
-from ...npu.rig import Rig
+from ...npu.rig import CORE_LOCK, Rig
 from ...sim import linked
-from ...sim.pipeline import Core
+from ...sim.pipeline import STORE_AT, Core, store_time
 from ..code import COUNTER, movx
 from ..report import Report, part
 from ..work import spread
@@ -322,6 +323,95 @@ def frozen_pipeline(r: Report) -> None:
             got = first(ks, [v == 0x5555 for v in out[:, 0]])
             r.equal(f"{what}, a load at distance {d}: its result is there for a move so many bundles behind the load", None if got is None else got - d,
                     latency)
+
+
+# --- the memory during a wait ------------------------------------------------------------------------------------------
+
+PLACE, VECTOR = 0x1000, 0x800  # in data memory: the word that the accesses use, 64 bytes of ones
+OLD, NEW = 0x01010104, 0x02020202  # what the word holds before the wait, and what it gets during the wait
+SETUP = [*ENABLE, *HEAD, movx("p1", DM + PLACE), movx("p2", DM + PLACE + 64), movx("p3", DM + VECTOR), movx("r1", 0x03030303), movx("r26", -64), movx("r24", 0),
+         movx("r31", 0), movx("r5", -1), mv("s0", "r24"), 8, I("VLDA_dmx_lda_x_idx_imm", dst="x0", ptr="p3", imm=0),
+         *[I("VLDA_dmx_lda_bm_idx_imm", dst=x, ptr="p3", imm=0) for x in ("bmll0", "bmlh0")], I("VLDA_dmx_lda_fifohl_idx_imm", dst="sfl", ptr="p3", imm=0), 10]
+ON_THE_WAY = {
+    "st": I("ST_dms_sts_idx_imm", src="r1", ptr="p1", imm=0), "vst": I("VST_dmx_sts_x_idx_imm", src="x0", ptr="p1", imm=0),
+    "vst.push": I("VST_PUSH_512", src="x0"), "vst.flush": I("VST_FLUSH_512_normal_flush"),
+    "vst.srs": I("VST_SRS_2x_dm_sts_srs_cm_idx_imm_srsSign0", src="cml0", su="s0", ptr="p1", imm=0),
+    "vst.push with a conversion": I("VST_PUSH_544_CONV_bfp16ebs16_ebs8", src="ex0"), "vst.flush with a conversion": I("VST_FLUSH_512_CONV_normal_flush"),
+    "st.s8": I("ST_s8_idx_imm", src="r1", ptr="p1", imm=0), "st.s16": I("ST_s16_idx_imm", src="r1", ptr="p1", imm=0)}
+LOAD = I("LDA_dms_lda_idx_imm", dst="r7", ptr="p1", imm=0)
+AROUND = range(-9, 7)  # distances from the instruction that waits to the access
+ODD, EVEN = [k for k in range(32) if k % 2], [k for k in range(32) if k % 2 == 0]  # cores: a cascade goes from an odd one to the even one below
+
+
+@dataclasses.dataclass
+class Wait:
+    """An instruction at which the core stops, and how the wait ends: ``late`` register writes, or what the core at the cascade's other end does."""
+
+    ins: I
+    stop: int  # the first distance behind it at which no bundle is issued
+    before: list = dataclasses.field(default_factory=list)
+    setup: list = dataclasses.field(default_factory=list)
+    late: list = dataclasses.field(default_factory=list)
+    partner: list = dataclasses.field(default_factory=list)
+
+
+WAITS = {"acq": Wait(I("ACQ_mLockId_imm", id=49, s1="r5"), 4, setup=[(-1, CORE_LOCK + 16, 0)], late=[(-1, CORE_LOCK + 16, 1)]),
+         "mov r, ss": Wait(read("r9"), 6, before=[write("r1"), write_last("r1"), 60], setup=LOOPBACK[:3], late=LOOPBACK[3:]),
+         "vmov x, scd": Wait(receive("x5"), 5, setup=CASCADE, partner=[send()]),
+         "vadd with scd": Wait(I("VADD_vmac_cm2_add_scd", dst="dm3", acc1="dm3", acc="r24"), 2, setup=CASCADE, partner=[send()]),
+         "mov ms": Wait(write_last("r1"), 1, before=[x for _ in range(45) for x in (write_last_nb("r1"), 6)], setup=LOOPBACK[:3], late=LOOPBACK[3:]),
+         "vmov mcd": Wait(send(), 1, before=[send(), 10, send(), 10], setup=CASCADE, partner=[receive()] * 3)}
+
+
+def around(w: Wait, access: I) -> tuple[list[int], list[bytes]]:
+    """The access at each distance from the instruction that waits (in one bundle with it only if their slots differ)."""
+    slots = {isa.INS[x.name]["slot"] for x in (w.ins, access)}
+    ds = [d for d in AROUND if d or len(slots) == 2]
+    return ds, [program([*SETUP, *w.before, 30, *placed(w.ins, access, d), 20, store("r7"), 20]) for d in ds]
+
+
+def in_wait(w: Wait, access: I, *, ends: bool) -> tuple[list[int], np.ndarray]:
+    """The distances and the data memories [n, bytes]. ends: the word at PLACE is changed during the wait, by the host or by the core that then ends it; else
+    the core waits until its memory is read, still enabled."""
+    ds, codes = around(w, access)
+    receives = w.ins.name != send().name and bool(w.partner)
+    places = (EVEN if receives else ODD)[:len(ds)]
+    change = [movx("p5", (0x40000 if receives else NORTH) + PLACE), movx("r2", NEW), 8, I("ST_dms_sts_idx_imm", src="r2", ptr="p5", imm=0), 50]
+    programs = [program([*ENABLE, 1500, *change, *w.partner, 20]) if ends and w.partner else IDLE] * 32
+    for k, p in zip(places, codes, strict=True):
+        programs[k] = p
+    data = np.zeros((32, PLACE + 128), np.uint8)
+    data[:, VECTOR:VECTOR + 64] = 1
+    if ends:
+        data[:, PLACE:PLACE + 4].view(np.uint32)[:] = OLD
+    late = [*[(k, PLACE, NEW) for k in places], *w.late] if ends and w.late else []
+    with Rig() as rig:
+        return ds, rig.run(programs, data, out_len=PLACE + 128, cycles=1 << 14, setup=w.setup, late=late, leave=not ends)[places]
+
+
+@part
+def stores_during_a_wait(r: Report) -> None:
+    """A wait does not hold back a store that is on its way to memory: one that writes in cycle c is, once the core has issued the bundle c - 5 behind it."""
+    for what, w in WAITS.items():
+        for name, ins in ON_THE_WAY.items():
+            ds, out = in_wait(w, ins, ends=False)
+            last = w.stop - 1 - (store_time(ins.name) - STORE_AT)
+            r.arrays(f"{what} waits for ever: a {name} at this distance is in memory", out[:, PLACE:].any(1), np.array([d <= last for d in ds]),
+                     lambda k, ds=ds: f"distance {ds[k]}")
+
+
+@part
+def loads_during_a_wait(r: Report) -> None:
+    """Every load that the core issues before it stops reads memory before the wait ends, the one of an ``st.s8`` too, which may write its old word afterwards."""
+    for what, w in WAITS.items():
+        ds, out = in_wait(w, LOAD, ends=True)
+        r.arrays(f"{what}: the word that an lda at this distance gets (the word changes during the wait)", out[:, :4].copy().view(np.uint32)[:, 0],
+                 np.array([OLD if d < w.stop else NEW for d in ds], np.uint32), lambda k, ds=ds: f"distance {ds[k]}")
+        ds, out = in_wait(w, ON_THE_WAY["st.s8"], ends=True)
+        last = w.stop - 1 - (store_time("ST_s8_idx_imm") - STORE_AT)
+        want = [NEW if d <= last else (OLD if d < w.stop else NEW) & ~0xFF | 3 for d in ds]
+        r.arrays(f"{what}: the word that an st.s8 at this distance leaves (the word changes during the wait)", out[:, PLACE:PLACE + 4].copy().view(np.uint32)[:, 0],
+                 np.array(want, np.uint32), lambda k, ds=ds: f"distance {ds[k]}")
 
 
 @part

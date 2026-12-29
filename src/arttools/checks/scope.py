@@ -19,6 +19,7 @@ C, M = events("core"), events("memory")
 TRACE_AT, TRACE_BYTES = 0xC000, 0x4000
 START, STOP = 124, 125  # user events 0 and 1 (both modules)
 GEN_C, GEN_M = 0x34008, 0x14008
+HOST_STOP = [(-1, GEN_C, STOP), (-1, GEN_M, STOP)]
 MASTERS = [0x3F000 + 4 * i for i in range(23)]
 
 
@@ -118,7 +119,9 @@ def program(body: list[bytes], *, before: list[bytes] | None = None, idle: int =
 
 
 def scope(rig: Rig, bodies: list[list[bytes]], *, core_events: list[int], mem_events: list[int], setup: Writes | None = None, before: list[list[bytes]] | None = None,
-          data: np.ndarray | None = None, after: Writes | None = None, mode: int = 0, idle: int = 40) -> list[dict]:
+          data: np.ndarray | None = None, after: Writes | None = None, mode: int = 0, idle: int = 40, late: Writes | None = None) -> list[dict]:
+    """See the module docstring. late: register writes about 1000 cycles after the cores' start; ``HOST_STOP`` ends the traces of cores that never get to
+    their own stop."""
     ms = routes(rig)
     n = len(bodies)
     d = np.zeros((n, 0x10000), np.uint8)
@@ -127,7 +130,8 @@ def scope(rig: Rig, bodies: list[list[bytes]], *, core_events: list[int], mem_ev
     d[:, TRACE_AT:].view(np.uint32)[:] = EMPTY
     on = [*trace_setup(core_events, mem_events, mode), (-1, BUS, 1), (-1, 0x3F004, 0xC0000008), (-1, 0x1DE04, 15), (-1, 0x14000, 1 << 31)]
     off = [(-1, 0x1DE00, 2), (-1, 0x1DE00, 0), (-1, 0x340D0, 0), (-1, 0x140D0, 0), *[(k, 0x3F004, ms[k][1]) for k in range(n)]]
-    o = rig.run([program(x, before=before[k] if before else None, idle=idle) for k, x in enumerate(bodies)], d, setup=[*on, *(setup or [])], after=[*off, *(after or [])])
+    o = rig.run([program(x, before=before[k] if before else None, idle=idle) for k, x in enumerate(bodies)], d, setup=[*on, *(setup or [])], late=late,
+                after=[*off, *(after or [])])
     out = []
     for k in range(n):
         p = packets(o[k, TRACE_AT:])

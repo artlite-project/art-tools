@@ -52,6 +52,7 @@ POOL = [
     | {f"{c}{k}" for c in ("wl", "wh", "el", "eh") for k in _XB} | {"ql2", "ql3", "qh2", "qh3", "s1", "s3", "lfl1", "lfh1", "lfe"}
     | {f"bm{h}{k}" for h in ("ll", "lh", "hl", "hh") for k in (2, 3)}]
 LOOPS = ("sp", "lc", "ls", "le", "lr", "CORE_ID")
+NEEDS_MORE = re.compile("VLDB_4x|PADDXM_pstm_sp|NOP|VMOV_alu_mv_mv_zero|MOV_alu_mv_mv_mv_cntr2l")
 
 
 @functools.lru_cache(None)
@@ -298,7 +299,7 @@ def against_table(r: Report, label: str, distances: range) -> None:
     """The pairs at these distances: disturbed exactly as documented. --quick: the documented ones and 4000 others."""
     A, B = side(0), side(1)
     sample = r.pick(0, 4000)
-    table = {k: w for k, w in documented().items() if k[2] in distances}
+    table = {k: w for k, w in documented().items() if k[2] in distances and {k[0].split(" (")[0], k[1].split(" (")[0]} <= {*swept()}}
     of = [by_label(0), by_label(1)]
     missing = [f"{a} ; {d}: {b}" for a, b, d in table if a not in of[0] or b not in of[1]]
     r.count(f"{label}: documented names that no case has", len(table), len(missing), missing[:4])
@@ -578,9 +579,9 @@ def over_registers(r: Report, what: str, families: list[tuple[str, str, int, Wan
 
 @functools.lru_cache(None)
 def swept() -> tuple[str, ...]:
-    """The instructions of the pairwise sweep: those of the documentation's table."""
+    """The instructions of the pairwise sweep: those of the documentation's table that need nothing around them (the others: ``hazards_apart.py``)."""
     data = load("hazards")
-    return tuple(n for n in RUNNABLE if n in data)
+    return tuple(n for n in RUNNABLE if n in data and not NEEDS_MORE.match(n))
 
 
 def names(pattern: str) -> list[str]:

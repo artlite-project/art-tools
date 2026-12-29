@@ -8,8 +8,8 @@
     run([upper, lower], start=[0, 7])            # the cycle in which each core issues its first bundle
     core.links = {"ms": loop, "ss": loop}        # loop = Loopback(): the stream output comes back at the stream input
 
-A core that waits freezes as a whole: nothing in its pipeline moves, so all of ``pipeline.py``'s times count only the cycles in
-which it goes on; ``core.waited`` has the others. What a core waits for:
+A core that waits issues nothing and no result reaches a register, so all of ``pipeline.py``'s times count only the cycles in which it
+goes on; ``core.waited`` has the others. Accesses that are on their way to memory arrive as without the wait (``Core.meanwhile``). What a core waits for:
 
 - A receive (``scd``) takes its word in the cycle in which it reads ``crSCDEn`` and the index: 5 after its issue (``vmov``) or 2
   (the vec slot's forms). Without a word the core stops before it issues that cycle's bundle: 4 or 1 bundles behind the receive have
@@ -167,10 +167,12 @@ def run(cores: list[Core], start: list[int] | None = None, limit: int = 1 << 16)
     while (live := [k for k, c in enumerate(cores) if not over(c)]) and now < limit:
         for k in live:
             if at[k] <= now:
-                if serve(cores[k], now):
-                    at[k] = now + go(cores[k])
+                c = cores[k]
+                if serve(c, now):
+                    at[k] = now + go(c)
+                    c.stood = 0
                 else:
-                    cores[k].waited += 1
+                    c.waited += 1 - c.meanwhile()  # (a cycle that a bank conflict takes is part of the wait)
                     at[k] = now + 1
         now += 1
     for c in cores:

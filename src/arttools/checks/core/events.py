@@ -21,10 +21,10 @@ from ...sim import machine
 from ...sim.pipeline import roles
 from ..accesses import accesses, events, offsets
 from ..cases import INS, RUNNABLE, Case
-from ..code import COUNTER, NOP, STORE, b, movx
+from ..code import COUNTER, MOVE, NOP, STORE, b, movx
 from ..fuzz import fuzz
 from ..report import Report, part
-from ..scope import scope
+from ..scope import HOST_STOP, scope
 from ..work import spread
 
 EVENT = events("core")
@@ -242,6 +242,30 @@ def flags(r: Report) -> None:
             r.count(f"{reg}: its bits {RAISED[reg]} are raised", len(RAISED[reg]), len(missing), [f"no test raised bit {b}" for b in missing])
 
 
+@part
+def flags_again(r: Report) -> None:
+    """A flag that is already set raises its event again: an instruction gives the same events whether the flags are all 0 or all 1 before it."""
+    names = raising()
+    made = dict(zip(RAISED, spread(one_round, [(reg, 0, r.seed, names[reg]) for reg in RAISED]), strict=True))
+    with Rig() as rig:
+        for reg, (s, code) in made.items():
+            if reg in MASKS:
+                put(s, MASKS[reg], np.full(512, 0xFFFF, np.uint32))
+            already = s.copy()
+            for flag in FLAG_EVENTS:
+                put(already, flag, np.full(512, (1 << machine.STORAGE[flag][0]) - 1, np.uint32))
+            got = []
+            for states in (s, already):
+                for watched in FLAG_SETS:
+                    run(rig, isa.program([1], pad=False), states, setup=counting([watched] * 32))
+                    base = counts(rig)
+                    run(rig, code, states, setup=counting([watched] * 32))
+                    got.append(counts(rig) - base)
+            first, again = np.concatenate(got[:2], 1), np.concatenate(got[2:], 1)
+            r.arrays(f"{reg}: events of a core's 16 tests with every flag set before", again, first, lambda k: f"core {k}")
+            r.equal(f"{reg}: some test raises an event", bool(first.any()), any(FLAG_EVENTS[reg].values()))
+
+
 # --- jumps, locks, done, events, streams and cascades: one instruction in a program of its own ------------------------------------------
 
 AT = 0x200  # where the instruction's bundle stands
@@ -390,6 +414,68 @@ def bundles(r: Report) -> None:
             seen(r, what, per_instruction(rig, [I("VLDB_4x16_lo", dst="wl3", src="wl0")], before=pointers, words=words), want)
 
 
+# --- events that stand for a group -------------------------------------------------------------------------------------------------
+
+STALLS, FLOW = REGS["CORE_MODULE:EVENT_GROUP_CORE_STALL_ENABLE"], REGS["CORE_MODULE:EVENT_GROUP_CORE_PROGRAM_FLOW_ENABLE"]
+NUMBER |= {e: EVENT[e] for e in ("GROUP_STALL", "GROUP_PROGRAM_FLOW", "GROUP_ERRORS_0", "GROUP_ERRORS_1")}
+ALL_STALLS = 0x1FF  # the reset value of STALLS: the four stalls (bits 0 to 3), DEBUG, ACTIVE, DISABLED and two of memory errors
+
+
+def of_groups(rig: Rig, ins: list[I], member: str, *, peer: list | None = None, me: int = 0, stalls: int = 0xF) -> list[int]:
+    """How often one run of the bundle ``ins`` raised [22, 32, ``member``], beyond a NOP in its place."""
+    other = quiet(peer or [])
+    pair = lambda x: [alone(x), other] if me == 0 else [other, alone(x)]
+    setup = [*counting([("GROUP_STALL", "GROUP_PROGRAM_FLOW", member, "memory stall")] * 4), (-1, STALLS, stalls), *LOOPBACK, *CASCADE, (-1, CORE_LOCK, 5),
+             (-1, CORE_LOCK + 16, 0)]
+    rig.run([*pair(ins), *pair([])], None, out_len=64, cycles=1 << 12, setup=setup, after=[(-1, STALLS, ALL_STALLS)])
+    got = counts(rig, 4)
+    return (got[me] - got[2 + me])[:3].tolist()
+
+
+@part
+def groups(r: Report) -> None:
+    """GROUP_STALL (22) is active with each of the four stalls, but by default in every cycle, as ACTIVE is one of its members; GROUP_PROGRAM_FLOW (32) comes with each
+    of the events 33 to 45."""
+    one, two = I("LDA_dms_lda_idx_imm", dst="r5", ptr="p2", imm=0), I("VLDB_dmx_ldb_x_idx_imm", dst="x1", ptr="p2", imm=0)
+    send, receive = I("VMOV_st_mv_mcd_x", src="x0"), I("VMOV_lda_mv_scd_x", dst="x1")
+    vector = I("VADD_vmac_cm2_add_reg", dst="dm1", acc1="dm2", acc2="dm3", acc="r0")
+    # what, bundle, the member that is counted, times [22, 32, the member]
+    cases = [("a bank conflict", [one, two], "memory stall", [1, 1, 1]), ("rel", [I("REL_mLockId_imm", id=OWN, s1="r1")], "lock stall", [1, 1, 1]),
+             ("acq", [I("ACQ_mLockId_imm", id=OWN, s1="r31")], "lock acquire", [1, 1, 1]), ("event #0", [I("EVENT_event0")], "event 0", [0, 1, 1]),
+             ("event #1", [I("EVENT_event1")], "event 1", [0, 1, 1]), ("jl", [I("JL_lng", i=AFTER)], "call", [0, 1, 1]), ("ret", [I("RET")], "return", [0, 1, 1]),
+             ("j", [I("J_lng", i=AFTER)], "call", [0, 0, 0]), ("vadd", [vector], "vector", [0, 1, 1]), ("lda", [one], "load", [0, 1, 1]),
+             ("vadd and lda, whose events come in two cycles", [vector, one], "vector", [0, 2, 1]), ("st", [I("ST_dms_sts_idx_imm", src="r5", ptr="p2", imm=0)], "store", [0, 1, 1]),
+             ("mov ms, r", [I("MOV_tlast", src="r1")], "stream put", [0, 1, 1])]
+    with Rig() as rig:
+        for what, ins, member, want in cases:
+            r.equal(f"{what}: times that 22, 32 and {member} are active", of_groups(rig, ins, member), want)
+        got = of_groups(rig, [I("MOV_lda", dst="r5")], "stream stall")
+        r.equal("a stream read that waits: 22 counts the cycles of the stall, 32 counts 1", (got[0] == got[2] > 1000, got[1]), (True, 1))
+    for what, ins, member, peer, me, want in (("vmov scd", receive, "cascade get", [send], 0, [0, 1, 1]), ("vmov mcd", send, "cascade put", [receive], 1, [0, 1, 1])):
+        with Rig() as rig:  # (words in the cascade would reach the next case)
+            r.equal(f"{what}: times that 22, 32 and {member} are active", of_groups(rig, [ins], member, peer=peer, me=me), want)
+    with Rig() as rig:
+        got = of_groups(rig, [receive], "cascade stall")
+        r.equal("a cascade receive that waits: 22 counts the cycles of the stall", got[0] == got[2] > 1000, True)
+        rig.run([alone([])], None, out_len=64, cycles=1 << 12, setup=counting([("GROUP_STALL", "memory stall", "GROUP_STALL", "memory stall")]))
+        now = counts(rig, 1)[0]
+        r.equal("with the reset's members 22 counts all cycles of a program without a stall", (now[0] > 1000, int(now[1])), (True, 0))
+
+
+@part
+def errors_of_a_missing_lock(r: Report) -> None:
+    """A lock instruction for a lock whose memory module does not exist raises LOCK_ACCESS_TO_UNAVAILABLE (67) and both error groups (46, 47), once."""
+    four = ("GROUP_ERRORS_0", "GROUP_ERRORS_1", "LOCK_ACCESS_TO_UNAVAILABLE", "lock release")
+    south = [k for k in range(32) if k % 4 == 0]  # (below row 2 is the memory tile, which a core cannot reach)
+    with Rig() as rig:
+        for what, ins, requests in (("rel", I("REL_mLockId_imm", id=5, s1="r1"), 1), ("acq", I("ACQ_mLockId_imm", id=5, s1="r31"), 0)):
+            rig.run([alone([ins])] * 32, None, out_len=64, cycles=1 << 12, setup=[*counting([four] * 32), *[(-1, CORE_LOCK + 16 * k, 1) for k in range(16)]])
+            got = counts(rig)
+            r.arrays(f"{what} of a lock south of the first row: 46, 47, 67 and the release requests", got[south], np.array([[1, 1, 1, requests]] * 8), lambda k: f"core {south[k]}")
+            others = [k for k in range(32) if k not in south]
+            r.arrays(f"{what} of a lock that exists: 46, 47, 67 and the release requests", got[others], np.array([[0, 0, 0, requests]] * 24), lambda k, others=others: f"core {others[k]}")
+
+
 # --- the cycle in which an event is raised -------------------------------------------------------------------------------------------
 
 TRACED = ("INSTR_EVENT_0", "INSTR_STREAM_GET", "INSTR_STREAM_PUT", "INSTR_CASCADE_GET", "INSTR_CASCADE_PUT", "INSTR_LOCK_ACQUIRE_REQ",
@@ -421,6 +507,44 @@ def cycles_of_events(r: Report) -> None:
     for (name, _, event, cycle), o in zip(cases, out, strict=True):
         marks, got = o["core"].get(0, []), o["core"].get(TRACED.index(event), [])
         r.equal(f"{name}: {event}, cycle counted from the issue", got[-1] - marks[-1] if marks and got else None, cycle)
+
+
+FLAGS_TRACED = ("INSTR_EVENT_0", "INSTR_LOAD", "UPS_OVERFLOW", "SPARSITY_OVERFLOW", "SRS_OVERFLOW", "LOCK_ACCESS_TO_UNAVAILABLE", "INSTR_LOCK_RELEASE_REQ", "LOCK_STALL")
+
+
+@part
+def cycles_of_flags(r: Report) -> None:
+    """The overflow events of ups, srs, sparsity and the FIFOs come in the cycle in which the flag is written, the loads of the FIFO instructions in cycle 2, and the
+    access to a missing lock in cycle 2 with its request."""
+    fifo = {"ptr_out": "p0", "fifo_reg_out": "lf0", "pos_out": "r24", "ptr": "p0", "fifo_reg": "lf0", "pos": "r24"}
+    vload = lambda d, imm: I(f"VLDA_dmx_lda_{'bm' if d[0] == 'b' else 'x'}_idx_imm", dst=d, ptr="p2", imm=imm)
+    # x0, cml0 and the memory at p0 = p2 = DM hold 0x7F in each byte, q0 ones; crSat is 1, so that what does not fit is an overflow
+    before = [b(movx(d, v)) for d, v in {"r9": -1, "r1": 1, "r0": 32, "p2": DM, "p0": DM, "r2": 31, "r3": 0}.items()]
+    before += [NOP * 2, b(I(MOVE, dst="s0", src="r2")), b(I(MOVE, dst="s1", src="r3")), b(I(MOVE, dst="crSat", src="r1")), NOP * 3]
+    before += [b(x) for x in (vload("x0", 0), vload("bmll0", 0), vload("bmlh0", 0), I("LDA_dmv_lda_q_idx_imm", dst="q0", ptr="p2", imm=0x70))] + [NOP * 10]
+    # instruction, event, its cycle; the core of the first case is in the lowest row, which has no locks below
+    cases: list[tuple[I, str, int]] = [(I("REL_mLockId_imm", id=5, s1="r1"), "LOCK_ACCESS_TO_UNAVAILABLE", 2)]
+    for ins, event, flag in ((I("VUPS_2x_mv_ups_w2b_upsSign1", dst="bmll0", src="wh0", su="s0"), "UPS_OVERFLOW", "srUPS_of"),
+                             (I("VLDA_UPS_2x_dmw_lda_ups_w2b_idx_imm_upsSign1", dst="bmll0", su="s0", ptr="p2", imm=0), "UPS_OVERFLOW", "srUPS_of"),
+                             (I("VST_SRS_2x_dm_sts_srs_cm_idx_imm_srsSign1", src="cml0", su="s1", ptr="p2", imm=64), "SRS_OVERFLOW", "srSRS_of"),
+                             (I("VMUL_vmul_cm_core_X_QX", dst="dm1", s1="x0", s2="qx0", acc="r0"), "SPARSITY_OVERFLOW", "srSparse_of"),
+                             (I("VLDB_POP_576_normal_pop", dst="ex2", **fifo), "SPARSITY_OVERFLOW", "srFifo_uf"),
+                             (I("VLDA_POP_576_normal_pop", dst="ex2", **fifo), "SPARSITY_OVERFLOW", "srFifo_uf"),
+                             (I("VST_PUSH_512", src="x0"), "SPARSITY_OVERFLOW", "srFifo_of")):
+        cycle = isa.cycles(ins.name, ins.ops)[f"def {flag}"][0]
+        assert cycle is not None
+        cases.append((ins, event, cycle))
+    cases += [(I(n, **({"dst": "x2"} if "POP" in n else {}), **fifo), "INSTR_LOAD", 2) for n in
+              ("VLDB_FILL_512", "VLDA_FILL_512", "VLDB_POP_512_normal_pop", "VLDA_POP_512_normal_pop")]
+    data = np.zeros((len(cases), 0x200), np.uint8)
+    data[:, :0x80], data[:, 0x70:0x80] = 0x7F, 0xFF
+    bodies = [[b(movx("r24", 0)), b(movx("r26", -150)), NOP * 6, b(I("EVENT_event0")), b(ins), NOP * 30] for ins, _, _ in cases]
+    with Rig() as rig:
+        out = scope(rig, bodies, core_events=[EVENT[e] for e in FLAGS_TRACED], mem_events=[], before=[before] * len(cases), data=data, late=HOST_STOP)
+    for (ins, event, cycle), o in zip(cases, out, strict=True):
+        marks, got = o["core"].get(0, []), o["core"].get(FLAGS_TRACED.index(event), [])
+        r.equal(f"{isa.text(ins)}: {event}, cycle counted from the issue", [t - marks[-1] for t in got] if marks else None, [cycle])
+
 
 T0, T1 = isa.bundle([I(COUNTER, dst="l14")]), isa.bundle([I(COUNTER, dst="l15")])
 RESULT = 0x100
