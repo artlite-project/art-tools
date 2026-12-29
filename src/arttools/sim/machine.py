@@ -102,6 +102,7 @@ class Machine:
     ports: Ports
     raw: np.ndarray
     used: np.ndarray | None
+    tile_lines: np.ndarray | None = None  # the address on the lines of the tile's registers, if it is not the instruction's own
 
     def __init__(self, s: np.ndarray, k0: int = 0, sp: np.ndarray | None = None):
         """s: the states [n, BLOCK] (a copy is changed); test j is at place k0 + j of its batch."""

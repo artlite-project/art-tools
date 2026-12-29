@@ -41,7 +41,7 @@ from numpy.typing import DTypeLike
 
 from .. import isa
 from ..isa.state import BLOCK, OFF, get, pieces, put
-from . import integer_formats
+from . import integer_formats, tile_access
 from .arbiter import UNIT, Banks, bank, touched
 from .control_flow import ADDRESS, AGU_FILES, AGU_MOVES, AGU_STORES, CONDITIONAL, REGISTER_JUMPS, TAKEN_JUMPS, Sequencer, agu_bus, change_of, jump_taken
 from .data_path import CONV, drive
@@ -66,6 +66,7 @@ SHARED_UNITS = (
     ("ups", re.compile("VLDA_.*UPS_"), re.compile("VUPS_"), 6),
     ("fixed", re.compile(".*_mOptConvDel"), re.compile("MOV_alu_mv_alu_flt2fx$"), 3),
 )
+OUTPUT = re.compile("ST_TM_|VMOV_st_mv_mcd_")  # (they and the stores share the way out of the st slot; the vst.srs, pushes and flushes are there later)
 STICKY = re.compile(r"sr(SRS_of|UPS_of|Fifo_uf|Sparse_of|FPFlags|F2IFlags|F2FFlags|F2BFlags|FPNlf|FPCnvFx2Fl|FPCnvFl2Fx)$")
 FIFO_HALF = re.compile(r"(lf[lh][01]|lfe|sf[lh])$")
 Word = np.ndarray | tuple[np.ndarray, np.ndarray]  # what a link gives: 64 bytes of a cascade, a stream's word and TLAST
@@ -222,6 +223,7 @@ class Flight:
         self.loads = "mayLoad" in flags and not self.tile
         self.stores = "mayStore" in flags and not self.tile
         self.partial = self.stores and store_time(ins.name) == STORE_AT + 6
+        self.lines: np.ndarray | None = None  # (an lda.tm and an st.tm of one bundle: the address that both use)
         self.word: np.ndarray | None = None  # (a part-word store: what it read, and the address it took from a late store)
         self.place: np.ndarray | None = None
         ev: dict[int, list[tuple]] = {}
@@ -243,6 +245,8 @@ class Flight:
                 ev.setdefault(t + (PART_AT if self.partial else LATE_AT), []).append(("part", None))
         self.events = ev
         self.link = link_of(ins.name)  # (the end of a link that it uses: linked.py)
+        if self.link == "mcd" and not core.links and not get(self.s, "crMCDEn").any():
+            self.link = None  # (it sends nothing)
         if self.link:
             if not core.links:
                 raise NotImplementedError(f"{isa.text(ins)}: a stream or cascade needs a link (linked.py)")
@@ -283,7 +287,7 @@ class Flight:
 
     def view(self) -> View:
         v = View(self.core, self.s.copy(), self.sp.copy())
-        v.frozen, v.late, v.cycles, v.registers = self.frozen, self.late, self.clock, self.registers
+        v.frozen, v.late, v.cycles, v.registers, v.tile_lines = self.frozen, self.late, self.clock, self.registers, self.lines
         if self.core.model is not None:
             v.flight = self
         v.bus = {"mv": self.mv_bus, "conv": self.conv.result().bus["conv"] if self.conv else self.core.conv0}
@@ -452,6 +456,7 @@ class Core:
         self.trace: list[tuple[int, int]] | None = None
         self.issued = 0
         self.unknown: set[str] = set()
+        self.outputs: dict[int, Flight] = {}  # the last st.tm and vmov mcd by their time
         self.tile: dict[int, np.ndarray] = {}  # the tile's registers that lda.tm and st.tm use: offset -> uint32 [n]
         self.banks = Banks(self.n, banks)
         self.part = np.zeros(self.n, np.int64)  # the address of the last part-word store
@@ -556,6 +561,8 @@ class Core:
                     self.units = {k: x for k, x in self.units.items() if k[1] > t - 8} | {(unit, t): f}
             if CONV.match(i.name):
                 self.conv = f
+            if OUTPUT.match(i.name):
+                self.outputs = {k: x for k, x in self.outputs.items() if k > t - 8} | {t: f}
             if "cntr" in i.name or (f.tile and f.ins.name.startswith("LDA")):
                 self.counters.append(f)
             if f.slot == "mv":
@@ -573,6 +580,9 @@ class Core:
             _address_unit(stack, access)
         self._shared_reads(ins, flights, [(f, r) for f, what, r in due if what == "read" and r is not None])
         tile = [f for f in flights if f.tile]
+        if len(tile) == 2:
+            lines = [tile_access.address(View(self, f.s, f.sp), f.ins) for f in tile]
+            tile[0].lines = tile[1].lines = lines[0] | lines[1]
         for f in tile:
             f.result()
         for f in tile:  # (a load beside a store reads the old value; the next bundle's load the new one)
@@ -760,6 +770,7 @@ class Core:
         full = sorted((f for f, what, _ in due if what == "store" and f is not part), key=lambda f: f.t)
         if self.watch is not None:
             self.watch += [(f.t, f.ins.name, a, data.shape[1]) for f in full for a, data, _ in f.result().stores]
+        meets = self.outputs.get(full[-1].t + store_time(full[-1].ins.name) - STORE_AT) if full else None  # (what has the st slot's way out in this cycle)
         if full:  # (of two stores of the st slot in one cycle the one issued later is done)
             f = full[-1]
             a, data, mask = f.result().stores[0]
@@ -769,6 +780,10 @@ class Core:
                     a, data, mask = f.result().raw & -32, data[:, :32], None
                 elif mask is None:  # (the byte enables of the last that has some, counted from the start of each)
                     mask = next((on for _, _, on in lost[::-1] if on is not None), None)
+            if meets is not None and meets.tile:  # (the store's data goes to the address of the st.tm, as an address of data memory)
+                a = tile_access.address(View(self, meets.s, meets.sp), meets.ins) & -data.shape[1]
+            elif meets is not None:  # (a vmov mcd: its data goes to the store's address)
+                data = get(meets.s, str(meets.ins.ops["src"]), np.uint8)[:, :data.shape[1]]
             want[:, 2] |= touched(a & -64, 64) if max(g.result().stores[0][1].shape[1] for g in full) == 64 else touched(a, data.shape[1])
             if part is not None and data.shape[1] > 4:  # (the address of this one, the 4 bytes of the other)
                 a, data, mask = f.result().raw & ~3, self._word(part, self.place_of(part)), None

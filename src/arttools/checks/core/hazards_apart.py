@@ -8,6 +8,7 @@ every jump, that a jump skips. Cascade instructions run with ``crSCDEn`` = ``crM
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import functools
 import re
@@ -34,16 +35,16 @@ from .hazards import AGAIN, KEEP, LATER, NOPB, POOL, Side, common_states, docume
 TM = 0x80000
 LOCKS, COUNTERS = 0x1F000, 0x31520  # the values of the tile's own locks, 16 bytes apart; the performance counters, which stand still
 OWN = 48  # the id of the first own lock
-FIRST, SECOND = (("p6", "r16", "r17", "dj0"), ("p7", "r8", "r9", "dj2"))  # the registers of a side with a fixed purpose: a pointer to a tile register or a jump's target, a lock's id, its change, 4
+FIRST, SECOND = (("p6", "r16", "r17", "dj0"), ("p7", "r8", "r9", "dj2"))  # the registers of a side with a fixed purpose: a pointer to a tile register or a jump's target, a lock's id, its change, 0
 SPECIAL = (FIRST, SECOND)
 LOCK_OF = ((2, 3), (6, 7))  # per side: the lock that an immediate names, the one that a register names
 FULL = 32  # a lock's value before the pair
-STILL = 0x1234  # a counter's
+STILL = 0x1234  # counter 0's, one more for each of the next ones; the sides use counters 1 and 2: with the OR of their addresses both would be on counter 3
 ZERO, ONE = ("r7", "r15"), ("r6", "r14")  # conditions of jumps
 GROUPS = ("plain", "stack", "jump")
 NEVER = {"DONE": "the core stands still"}
 END_OF_SLOTS, TARGET = 112, 140  # byte offsets in a jump's test: behind the delay slots, where the jump goes (a multiple of 16 in program memory)
-BYTES = {"plain": 48, "stack": 48, "jump": 192}
+BYTES = {"plain": 48, "jump": 192}
 SP = "[sp"
 
 
@@ -74,12 +75,12 @@ def resources(name: str) -> set[str]:
 
 def _case(name: str, k: int, rng: np.random.Generator) -> Case:
     """A case of ``name`` with registers of side ``k``."""
-    d, (pointer, ident, change, four) = isa.INS[name], SPECIAL[k]
+    d, (pointer, ident, change, zero) = isa.INS[name], SPECIAL[k]
     fixed: dict[str, str | int] = {}
     if name.startswith(("ACQ", "REL")):
         fixed = {"id": ident if name.endswith("_reg") else OWN + LOCK_OF[k][0], "s1": change if name.startswith("ACQ") else {"r17": "r18", "r9": "r10"}[change]}
     elif "_TM_" in name:
-        fixed = {"ptr": pointer} | ({"dj": four} if name.endswith("_idx") else {}) | ({"imm": 4} if "imm" in name else {})
+        fixed = {"ptr": pointer} | ({"dj": zero} if name.endswith("_idx") else {}) | ({"imm": 0 if "_idx" in name else 4} if "imm" in name else {})
     elif name in FLOW:
         fixed = {o["name"]: v for o in d["operands"] for v in [{"a": pointer, "s0": ZERO[k] if name == "JZ" else ONE[k], "i": 0}.get(o["name"])] if v is not None}
     elif name == "PADDXM_pstm_sp_imm":
@@ -122,6 +123,11 @@ def sides(which: tuple[str, str]) -> tuple[Side, Side]:
     return tuple(hazards.side(k) if g == "all" else side(k, g) for k, g in enumerate(which))  # ty: ignore[invalid-explicit-return]
 
 
+def group_with(which: tuple[str, str]) -> str:
+    """What has to be around the pairs of an experiment."""
+    return "+".join(g for g in GROUPS if g in which)
+
+
 def states(which: tuple[str, str], rng: np.random.Generator) -> np.ndarray:
     """``common_states`` with the values that the instructions of ``which`` need, at the 16 places."""
     s = common_states(rng)
@@ -132,16 +138,16 @@ def states(which: tuple[str, str], rng: np.random.Generator) -> np.ndarray:
     word("crSCDEn", 0)
     word("crMCDEn", 0)
     word("r26", 27)  # (odd: the conditional lock instructions run)
-    target = np.array([_address(k) for k in range(PER_CORE)]) + TARGET
+    target = np.array([_address(group_with(which), k) for k in range(PER_CORE)]) + TARGET
     for k, g in enumerate(which):
         if g == "all":
             continue
-        pointer, ident, change, four = SPECIAL[k]
-        word(four, 4)
+        pointer, ident, change, zero = SPECIAL[k]
+        word(zero, 0)
         word(ident, OWN + LOCK_OF[k][1])
         word(change, -1)
         word({"r17": "r18", "r9": "r10"}[change], 1)
-        word(pointer, target if g == "jump" else TM + COUNTERS + 8 * k)
+        word(pointer, target if g == "jump" else TM + COUNTERS + 4 + 4 * k)
         word(ZERO[k], 0)
         word(ONE[k], 5)
         word(f"m{4 + 2 * k}", -128)
@@ -165,35 +171,48 @@ def _save(reg: str, k: int) -> I:
 
 @functools.lru_cache(None)
 def around(group: str, place: int) -> tuple[bytes, bytes]:
-    """The code before and after a pair."""
-    if group == "jump":
-        return b"", b""
-    if group == "stack":  # (the new sp is kept in lc; le is 0, so there is no loop)
-        return b"", isa.program([10, I(MOVE, dst="lc", src="sp"), 4, I("MOVXM", dst="sp", i=window(place) + BLOCK), 2], pad=False)
+    """The code before and after a pair. group: a name of GROUPS, or two with a "+"."""
+    # (the new sp is kept in lc; le is 0, so there is no loop)
+    stack = isa.program([10, I(MOVE, dst="lc", src="sp"), 4, I("MOVXM", dst="sp", i=window(place) + BLOCK), 2], pad=False) if "stack" in group else b""
+    if "plain" not in group:
+        return b"", stack
     send = I("MOV_tlast", src="r0")
     # (two words wait at the input; the block-float converter and the bus of the mv slot hold x0 and what is made of it)
     before = [send, send, I("VCONV_bfp16ebs8_fp32", dst="ex0", src="dm0"), 8, *[I(LDR, dst=q, imm=OFF[q][0] - BLOCK) for q in ("el0", "eh0")],
               I("VLDA_dmx_lda_x_spill", dst="x0", imm=OFF["x0"][0] - BLOCK), 10, I("VMOV_alu_mv_mv_x", dst="x0", src="x0"), 20]
-    after: list = [SETTLE, _save("r0", 0), I(MOVE, dst="lc", src="p0"), I("MOVX_alu_cg", dst="r0", i=77), 1, send, 26]
+    after: list = [SETTLE, _save("r0", 0), I(MOVE, dst="ls", src="p0"), I("MOVX_alu_cg", dst="r0", i=77), 1, send, 26]
     for j in range(4):
         after += [I("MOV_nb_lda", dst="r0"), 6, _save("r0", 1 + j)]
     after += [I("MOV_nb_lda", dst="r0"), 6]
-    tile = [(LOCKS + 16 * i, FULL) for i in (*LOCK_OF[0], *LOCK_OF[1])] + [(COUNTERS + 4 * i, STILL) for i in range(4)]
-    for j, (a, v) in enumerate(tile):
-        after += [I("MOVXM", dst="p0", i=TM + a), 1, I("LDA_TM_idx_imm", dst="r0", ptr="p0", imm=0), 6, _save("r0", 5 + j), I("MOVXM", dst="r0", i=v), 1,
-                  I("ST_TM_idx_imm", src="r0", ptr="p0", imm=0), 1]
-    after += [I(LDR, dst="r0", imm=ROOM[0] - BLOCK), I(MOVE, dst="p0", src="lc"), 8]
-    return isa.program(before, pad=False), isa.program(after, pad=False)
+    tile = [(LOCKS + 16 * i, FULL) for i in (*LOCK_OF[0], *LOCK_OF[1])] + [(COUNTERS + 4 * i, STILL + i) for i in range(4)]
+    # (one load a cycle: each is stored 7 cycles later, before the next one's value lands)
+    ops: list[list[I]] = [[] for _ in range(len(tile) + 8)]
+    for j, (a, _) in enumerate(tile):
+        ops[j].append(I("MOVXM", dst="p0", i=TM + a))
+        ops[j + 1].append(I("LDA_TM_idx_imm", dst="r0", ptr="p0", imm=0))
+        ops[j + 8].append(_save("r0", 5 + j))
+    after += [[*sorted(x, key=lambda i: i.slot != "lng")] for x in ops[:-1]] + [ops[-1]]
+    for a, v in tile:
+        after += [I("MOVXM", dst="p0", i=TM + a), I("MOVX_alu_cg", dst="r0", i=v) if -1024 <= v < 1024 else I("MOVXM", dst="r0", i=v), I("ST_TM_idx_imm", src="r0", ptr="p0", imm=0)]
+    after += [I(LDR, dst="r0", imm=ROOM[0] - BLOCK), I(MOVE, dst="p0", src="ls"), 8]
+    return isa.program(before, pad=False), stack + isa.program(after, pad=False)
 
 
 BUS = 0x32038  # Core_Processor_Bus: lda.tm and st.tm wait for ever without bit 0
-SETUP = [(-1, BUS, 1), *LOOPBACK, *((-1, LOCKS + 16 * i, FULL) for i in range(8)), *((-1, COUNTERS + 4 * i, STILL) for i in range(4))]
+SETUP = [(-1, BUS, 1), *LOOPBACK, *((-1, LOCKS + 16 * i, FULL) for i in range(8)), *((-1, COUNTERS + 4 * i, STILL + i) for i in range(4))]
+
+
+def _before_jump(group: str, place: int) -> bytes:
+    """The code before a jump's test, a multiple of 16 bytes."""
+    before = around(group, place)[0]
+    return NOPB * (-len(before) % 16 // 2) + before
 
 
 @functools.lru_cache(None)
-def _address(place: int) -> int:
+def _address(group: str, place: int) -> int:
     """Where a jump's test begins in program memory."""
-    a = snippet_address(BYTES["jump"], place)
+    before = len(_before_jump(group, place))
+    a = snippet_address(before + BYTES["jump"] + len(around(group, place)[1]), place) + before
     assert (a + TARGET) % 16 == 0
     return a
 
@@ -203,9 +222,9 @@ def _placed(i: I, address: int) -> I:
     return I(i.name, **{**i.ops, "i": address + TARGET}) if i.name in FLOW and "i" in i.ops else i
 
 
-def _jump_code(first: I | None, second: I | None, d: int, place: int) -> bytes:
+def _jump_code(group: str, first: I | None, second: I | None, d: int, place: int) -> bytes:
     """A jump among them ends its delay slots at END_OF_SLOTS; behind them a mark (lc), then the target."""
-    a = _address(place)
+    a = _address(group, place)
     x, y = (None if i is None else _placed(i, a) for i in (first, second))
     if x is not None and y is not None and not d:
         bundles, jump = [isa.bundle([x, y])], 0
@@ -220,17 +239,17 @@ def _jump_code(first: I | None, second: I | None, d: int, place: int) -> bytes:
     head = b"".join(slots) + NOPB * (jump + 6 - len(slots))
     mark = isa.program([I("MOVXM", dst="lc", i=0x5A5)], pad=False)
     code = NOPB * ((END_OF_SLOTS - len(head)) // 2) + head + mark + NOPB * ((TARGET - END_OF_SLOTS - len(mark)) // 2) + b"".join(late)
-    return code + NOPB * ((BYTES["jump"] - len(code)) // 2)
+    return _before_jump(group, place) + code + NOPB * ((BYTES["jump"] - len(code)) // 2) + around(group, place)[1]
 
 
 def test_code(group: str, first: Case | None, second: Case | None, d: int, place: int) -> bytes:
-    if group == "jump":
-        return _jump_code(first.ins if first else None, second.ins if second else None, d, place)
+    if "jump" in group:
+        return _jump_code(group, first.ins if first else None, second.ins if second else None, d, place)
     before, after = around(group, place)
     x, y = (c.ins if c else None for c in (first, second))
     body = isa.bundle([x, y]) if x and y and not d else b"".join([
         isa.program([x], pad=False) if x else b"", NOPB * (d - 1) if x and y else b"", isa.program([y], pad=False) if y else b""])
-    return before + body + NOPB * ((BYTES[group] - len(body)) // 2) + after
+    return before + body + NOPB * ((BYTES["plain"] - len(body)) // 2) + after
 
 
 HISTORY = {"VMOV_alu_mv_mv_bus": re.compile("mv$"), "VCONV_bfp16ebs16_last": re.compile("st$")}
@@ -329,8 +348,8 @@ def _observe(job: tuple[tuple[str, str], str, list[int], range, str]) -> tuple[l
     return out, len(pairs)
 
 
-EXPERIMENTS = [(("plain", "all"), "plain"), (("all", "plain"), "plain"), (("plain", "plain"), "plain"), (("stack", "all"), "stack"), (("all", "stack"), "stack"),
-               (("jump", "all"), "jump"), (("all", "jump"), "jump")]
+EXPERIMENTS = [("plain", "all"), ("all", "plain"), ("plain", "plain"), ("stack", "all"), ("all", "stack"), ("stack", "plain"), ("plain", "stack"),
+               ("jump", "all"), ("all", "jump"), ("jump", "plain"), ("plain", "jump"), ("jump", "stack"), ("stack", "jump")]
 
 
 def observe(which: tuple[str, str], group: str, rng: np.random.Generator, *, every: int = 1) -> tuple[dict[tuple[str, str, int], int], dict[tuple[str, str, int], str], int]:
@@ -357,23 +376,32 @@ def observe(which: tuple[str, str], group: str, rng: np.random.Generator, *, eve
 
 def against_table(r: Report, number: int) -> None:
     """The pairs of an experiment: disturbed exactly as documented."""
-    which, group = EXPERIMENTS[number]
+    which = EXPERIMENTS[number]
+    group = group_with(which)
     A, B = sides(which)
     label = f"{which[0]} instructions, then {which[1]}"
     every = r.pick(1, 6)
     rng = r.rng("state", number)
     seen, example, tests = observe(which, group, rng, every=every)
-    at = [{n: i for i, n in reversed(list(enumerate(S.labels)))} for S in (A, B)]
+    at: list[dict[str, list[int]]] = [collections.defaultdict(list), collections.defaultdict(list)]
+    for S, v in zip((A, B), at, strict=True):
+        for i, n in enumerate(S.labels):
+            v[n].append(i)
     table = {k: w for k, w in documented().items() if k[0] in at[0] and k[1] in at[1]}
-    pair = lambda k: (at[0][k[0]], at[1][k[1]], k[2])
-    held = lambda k: independent(A, pair(k)[0], B, pair(k)[1]) and possible(A.cases[pair(k)[0]], B.cases[pair(k)[1]], k[2])
-    odd = sorted(k for k in {*seen, *(table if every == 1 else ())} if bool(seen.get(k)) != bool(table.get(k)) and held(k))
-    for turn in range(AGAIN):  # (two results may agree by chance)
+
+    def pairs(k: tuple[str, str, int]) -> list[tuple[int, int, int]]:  # (a label with a kind of register stands for a case that writes it and one that reads it)
+        return [(a, b, k[2]) for a in at[0][k[0]] for b in at[1][k[1]] if independent(A, a, B, b) and possible(A.cases[a], B.cases[b], k[2])]
+    hidden = lambda k: "_scd_" in k[0] and k[1] == "VMOV_alu_mv_mv_zero" and not seen.get(k)  # (without a word from the cascade both results are 0)
+    odd = sorted(k for k in {*seen, *(table if every == 1 else ())} if not hidden(k) and bool(seen.get(k)) != bool(table.get(k)) and pairs(k))
+    for turn in range(AGAIN):  # (two results may agree by chance, and a jump that goes astray may do no harm at one place of program memory: each at four places)
         if not odd:
             break
-        st = states(which, r.rng("state", number, turn + 1))
-        what = judge(which, group, np.array([pair(k) for k in odd]), st, alone(which, group, st), single=True)
-        odd = [k for k, w in zip(odd, what.tolist(), strict=True) if bool(w) != bool(table.get(k))]
+        rng = r.rng("state", number, turn + 1)
+        st = states(which, rng)
+        again = np.array([(n, *p) for n, k in enumerate(odd) for p in pairs(k)] * 4)
+        again = again[rng.permutation(len(again))]
+        what = judge(which, group, again[:, 1:], st, alone(which, group, st), single=True)
+        odd = [k for n, k in enumerate(odd) if bool(what[again[:, 0] == n].any()) != bool(table.get(k))]
     r.count(label, tests, len(odd), [f"{example.get(k) or k}: NPU {words(seen.get(k, 0))}, documented {words(table.get(k, 0))}" for k in odd[:8]])
 
 
@@ -387,12 +415,12 @@ def streams_locks_and_tile(r: Report) -> None:
 @part
 def stack_pointer(r: Report) -> None:
     """``paddxm`` of sp uses the address adder of the lda slot: it disturbs the accesses of its bundle that use it, and nothing at a distance."""
-    for k in (3, 4):
+    for k in range(3, 7):
         against_table(r, k)
 
 
 @part
 def jumps(r: Report) -> None:
     """A jump disturbs others, and is disturbed, only in the documented pairs of one bundle, whether they stand before it, in its delay slots or at its target."""
-    for k in (5, 6):
+    for k in range(7, len(EXPERIMENTS)):
         against_table(r, k)

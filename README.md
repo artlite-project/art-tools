@@ -68,7 +68,7 @@ print(isa.state.get(core.s, "r2", np.uint32))                    # [11 21 31]
 
 | package | imports | holds |
 |---|---|---|
-| `arttools.isa` | - | instructions, registers, encoder and decoder, the tiles' address map, transactions |
+| `arttools.isa` | - | instructions, registers, encoder and decoder, the ports that instructions share, the tiles' address map, transactions |
 | `arttools.npu` | `isa` | a client for the driver, and a rig that runs small programs on all 32 cores |
 | `arttools.sim` | `isa` | what each instruction computes, pipeline, memory banks, locks, streams, cascades, the tile |
 | `arttools.checks` | all | the comparison with the hardware |

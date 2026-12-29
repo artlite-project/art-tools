@@ -13,13 +13,14 @@ from ... import isa
 from ...isa.state import BLOCK, PER_CORE, put
 from ...npu.harness import run
 from ...npu.rig import DM, Rig
-from ...sim.pipeline import Core
+from ...sim.pipeline import STORE_AT, Core, store_time
 from ..accesses import BUS, TM
 from ..code import COUNTER, EXIT, NOP, REGS_AT, TRACE, TRACE_WORDS, Code, I, b, movxm, program, run_traced
-from ..leaves import random_state
+from ..leaves import leaves_of, random_state
 from ..report import Report, part
 from ..sweep import Job, judge
 from ..work import spread
+from .memory_order import aim, memory_state, plain
 
 CONTROL0 = 0x31500  # Performance_Control0: 0, the counters 0 and 1 start and stop on no event
 TIMER_LOW, COUNTER0, COUNTER1 = 0x340F8, 0x31520, 0x31524
@@ -297,3 +298,131 @@ def bus_off(r: Report) -> None:
                 if on:
                     r.equal(f"{name}: cycles from cntr to cntr", o["r"][2] - o["r"][0], 2)
                     r.equal(f"{name}: r1 is not 7 any more" if what == "lda.tm" else f"{name}: r1 is still 7", o["trace"][-1:] != [7], what == "lda.tm")
+
+
+# --- what it shares with other instructions ------------------------------------------------------------------------------------
+
+BANK = 0x31520  # Performance_Counter0 to 3 lie in one 16-byte line: with every OR of their addresses a test stays on them
+WORDS = [f"r{k}" for k in range(16, 20)]
+
+
+def _place(s: np.ndarray, rng: np.random.Generator, ins: str, k: int) -> I:
+    """A random form of ``ins`` with pointer and modifier k (p{k}, m{k}, d{k}) on one of the four counters."""
+    ops: dict = {"ptr": f"p{k}"}
+    n, step = len(s), 4 * rng.integers(0, 4, len(s))
+    base = TM + BANK + 4 * rng.integers(0, 4, n)
+    if ins.endswith("_idx_imm"):
+        ops["imm"] = 4 * int(rng.integers(-8, 8))
+        base = base - ops["imm"]
+    elif ins.endswith("_idx"):
+        ops["dj"] = f"dj{k}"
+        dj = 4 * rng.integers(-64, 64, n)
+        put(s, f"dj{k}", dj.astype(np.int32).view(np.uint32))
+        base = base - dj
+    elif ins.endswith("_imm"):
+        ops["imm"] = 4 * int(rng.integers(-8, 8))
+    else:
+        ops["mod"] = {"2D": f"d{k}", "3D": f"d{k}_3d"}.get(ins[-2:], f"m{k}")
+        put(s, f"m{k}", step.astype(np.uint32))
+    put(s, f"p{k}", (base & 0xFFFFF).astype(np.uint32))
+    return I(ins, **ops, **({"dst": "r20"} if ins.startswith("LDA") else {"src": "r21"}))
+
+
+def _counters(body: list) -> list:
+    """The four counters are written before ``body`` and read after it."""
+    before = [I("ST_TM_idx_imm", src=w, ptr="p7", imm=4 * k) for k, w in enumerate(WORDS)]
+    return [*before, 8, *body, 12, *[I("LDA_TM_idx_imm", dst=f"r{k}", ptr="p7", imm=4 * k) for k in range(4)], 8]
+
+
+def _states(rng: np.random.Generator) -> np.ndarray:
+    s = np.concatenate([random_state(rng) for _ in range(PER_CORE)])[:PER_CORE]
+    put(s, "p7", np.full(len(s), TM + BANK, np.uint32))
+    return s
+
+
+def _run_jobs(jobs: list[Job]) -> list:
+    with Rig() as rig:
+        out = run(rig, [x for j in jobs for x in j.snippets()], np.concatenate([j.states for j in jobs]), setup=ON)
+    return judge(jobs, np.split(out.reshape(-1, BLOCK), len(jobs)))
+
+
+def _both(job: tuple[str, str, int, int]) -> list:
+    load, store, choices, seed = job
+    rng, jobs = np.random.default_rng([seed, *f"{load} {store}".encode()]), []
+    for _ in range(choices):
+        s = _states(rng)
+        jobs.append(Job(_counters([[_place(s, rng, load, 2), _place(s, rng, store, 3)]]), s, f"{load} beside {store}"))
+    return _run_jobs([*jobs, Job(_counters([]), _states(rng), f"{load} beside {store}")])  # (the host polls the last core: ``order_under_a_poll``)
+
+
+@part
+def one_set_of_address_lines(r: Report) -> None:
+    """An lda.tm and an st.tm in one bundle both use the OR of their two addresses, offsets included: the store writes that register and the load returns its old
+    value. The pointers and counters step as alone."""
+    jobs = [(a, b, r.pick(31, 4), r.seed) for a in FORMS for b in FORMS if a.startswith("LDA") and b.startswith("ST")]
+    for result in spread(_both, jobs):
+        for label, n, bad, differences in result:
+            r.count(label.split(" beside ")[1], n, bad, differences)
+
+
+@part
+def order_under_a_poll(r: Report) -> None:
+    """While the host polls a register of the tile, an lda.tm waits now and then. If an st.tm to the same register is in its bundle, it then reads after that one:
+    the new value, not the old one. ``Rig`` polls the timer of the last core that it starts, and no other core."""
+    rows, row, repeats = 24, 7, 8
+
+    def program_after(lead: int) -> bytes:  # (rows of 7 pairs, one a cycle; r8 and r9, 0x1111 and 0x2222, are stored in turn)
+        body = [NOP] * (3 * lead)
+        for k in range(rows):
+            body += [*[b(_lda(f"r{j}", "p3"), _sta(f"r{9 - (k * row + j) % 2}", "p3")) for j in range(row)], *N * 7, *[_st(f"r{j}") for j in range(row)]]
+        return _timed(body)
+    fresh, other = [0, 0], [0, 0]
+    old = np.array([0x1111 * (1 + k % 2) for k in range(rows * row)])
+    with Rig() as rig:
+        for lead in range(repeats):
+            code = program_after(lead)
+            for at, x in enumerate(run_traced([code, code], rig=rig, setup=ON, empty=EMPTY)):
+                got = np.array(x["trace"])
+                fresh[at] += int((got == 0x3333 - old).sum())
+                other[at] += int(((got != old) & (got != 0x3333 - old)).sum())
+    r.equal("values that are neither the old nor the new one", other, [0, 0])
+    r.equal("new values on a core that is not polled", fresh[0], 0)
+    r.equal(f"new values on the polled core, in {repeats * rows * row} pairs: some", fresh[1] > 0, True)
+
+
+def _line(reg: str, *, store: bool = False) -> I:
+    return I("VST_dmx_sts_x_idx_imm", ptr="p6", imm=0, src=reg) if store else I("VLDA_dmx_lda_x_idx_imm", ptr="p6", imm=0, dst=reg)
+
+
+LATE = [n for n in isa.INS if n.startswith("VST_") and store_time(n) > STORE_AT]
+
+
+def _late(job: tuple[str, int, int]) -> list:
+    """A late store, and an st.tm or a vmov to mcd that leaves the st slot in the cycle in which the store writes."""
+    name, choices, seed = job
+    rng, jobs = np.random.default_rng([seed, *name.encode()]), []
+    apart = store_time(name) - STORE_AT
+    for k in range(choices):
+        c = plain(name, "p3", rng)
+        s = memory_state([c], rng)
+        aim(s, c, 256, rng)
+        put(s, "p7", np.full(len(s), TM + BANK, np.uint32))
+        put(s, "crMCDEn", np.zeros(len(s), np.uint32))
+        other = [I("ST_TM_idx_imm", src="r21", ptr="p7", imm=4), I("VMOV_st_mv_mcd_x", src=f"x{int(rng.integers(10))}"), I("VMOV_st_mv_mcd_bm", src=f"bm{'lh'[k & 1]}{'lh'[k >> 1 & 1]}{int(rng.integers(5))}")][k % 3]
+        d = apart if k < choices - 3 else apart + (-1, 1, 2)[k % 3]  # (the last three: beside that distance)
+        if {"p7", "r21"} & {str(v) for v in c.ops.values()} or any(leaves_of("x10") & leaves_of(v) for v in c.ops.values() if isinstance(v, str)):
+            continue
+        body = [c.ins, *[d - 1] * (d > 1), other] if d else [c.ins, other]
+        put(s, "p6", np.full(len(s), DM + (BANK & 0xFFC0), np.uint32))  # the line of data memory that an st.tm of the counters names; it is another test's
+        body = [_line("x10"), 9, _line("x8", store=True), 9, *body, 9, _line("x11"), 9, _line("x10", store=True), I("VMOV_alu_mv_mv_x", dst="x10", src="x8"), 3]
+        jobs.append(Job([*_counters([])[:5], *body, 12, I("LDA_TM_idx_imm", dst="r20", ptr="p7", imm=4), 8], s, "st.tm" if k % 3 == 0 else "vmov mcd"))
+    return _run_jobs(jobs)
+
+
+@part
+def late_stores(r: Report) -> None:
+    """A vst.srs, a push or a flush writes the memory 1 to 3 cycles later than an st. If the st slot has an st.tm in that cycle, the store's data goes to the address of the
+    st.tm in data memory; if it has a vmov to mcd, the vmov's data goes to the store's address. The st.tm and the vmov, issued last, are done as alone."""
+    for result in spread(_late, [(n, r.pick(27, 6), r.seed) for n in LATE]):
+        for label, n, bad, differences in result:
+            r.count(label, n, bad, differences)
