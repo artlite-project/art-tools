@@ -27,7 +27,7 @@ def touched(different: np.ndarray) -> list[set[int]]:
     """Per test, from a mask of bytes [n, BLOCK]: the numbers of the leaves with a differing byte, -1 for the memory window."""
     total = np.concatenate([np.zeros((len(different), 1), np.int32), np.cumsum(different, 1, dtype=np.int32)], 1)
     d, m = total[:, _END] != total[:, _START], total[:, MEM] != 0
-    return [set(np.flatnonzero(x).tolist()) | ({-1} if y else set()) for x, y in zip(d, m, strict=True)]
+    return [set(np.flatnonzero(x).tolist()) | ({-1} if y else set()) for x, y in zip(d, m.tolist(), strict=True)]
 
 
 def canonical(s: np.ndarray) -> None:

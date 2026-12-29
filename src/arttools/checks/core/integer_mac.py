@@ -457,7 +457,7 @@ def mixed_jobs(item: tuple[str, int], rng: np.random.Generator) -> list[Job]:
         v = np.zeros((n, 128), np.uint8)
         for w in (1, 2, 4):
             e = extremes(w)[rng.integers(0, 8, (n, 128 // w))].reshape(n, 128)
-            at = np.array([MODES[x]["x" if reg in ("y2", "y3") and "Y_" in name else "y"] // 8 or 1 for x in k]) == w
+            at = np.array([MODES[x]["x" if reg in ("y2", "y3") and "Y_" in name else "y"] // 8 or 1 for x in k.tolist()]) == w
             v[at] = e[at]
         noise = rng.random((n, 128)) < rng.choice([0, 0.1, 0.5], (n, 1))
         put(s, reg, np.where(noise, rng.integers(0, 256, (n, 128), np.uint8), v))

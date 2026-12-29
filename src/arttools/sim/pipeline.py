@@ -724,6 +724,7 @@ class Core:
             late = turn[:, 2] < turn[:, u] if u != 2 else np.zeros((self.n, 8), bool)
             if late.any():  # (the bytes whose bank stored first)
                 old = f.word if k is None else f.frozen[k]  # ty: ignore[not-subscriptable]
+                assert old is not None
                 self._read(f, k, np.where(late[i, bank(at)], self.dm[i, at - DM & self.mask], old))
         for f, _ in loads:
             f.res = None

@@ -81,7 +81,7 @@ def shift_right(v: Ints, d: np.ndarray) -> np.ndarray:
     return q + ((r > half) | ((r == half) & (d > 0) & (q & 1 == 1)))
 
 
-def bit_length(v: np.ndarray) -> np.ndarray:
+def bit_length(v: np.ndarray | np.int64) -> np.ndarray:
     """v >= 0, below 2**52."""
     return np.frexp(v.astype(np.float64))[1].astype(np.int64)
 

@@ -280,7 +280,7 @@ def full_loopback(r: Report) -> None:
             rig.run([DRAIN] * 32, None, out_len=64, cycles=1 << 14, setup=LOOPBACK)
             out = rig.run([program([*HEAD, movx("r6", 0), 2, store("r6"), movx("p0", DM), movx("r6", 0x600D), *fill, 40, ins, *at(k, write_last("r2")), 20,
                                     store("r6"), 8, *[read_nb("r4")] * 45, 8]) for k in ks], None, out_len=64, cycles=1 << 14, setup=LOOPBACK).view(np.uint32)
-        r.equal(f"{name}: the distances of a blocking write behind it that complete", [k for k, v in zip(ks, out[:, 0], strict=True) if v == 0x600D],
+        r.equal(f"{name}: the distances of a blocking write behind it that complete", [k for k, v in zip(ks, out[:, 0].tolist(), strict=True) if v == 0x600D],
                 list(range(6, 13)))
 
 
