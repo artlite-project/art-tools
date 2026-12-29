@@ -95,7 +95,7 @@ class Rig:
                   cycles: int = 1 << 14, setup: Writes | None = None) -> np.ndarray:
         """``run`` for at most 32 programs of one length (uint8 [n, bytes]): the transaction is built once per shape and
         only its program words change, about 1 ms a dispatch. The returned array is the output buffer itself, valid
-        until the next dispatch."""
+        until the next dispatch or ``close``."""
         n, size = programs.shape
         nin = data.shape[1]
         key = (n, size, nin, data_at, out_at, out_len, cycles, tuple(setup or ()))
@@ -121,6 +121,8 @@ class Rig:
 
     def close(self) -> None:
         self.context.close()
+        self.inb.free()  # (a mapping that stays keeps the device open, and with it the context's heap: 68 MB until the process ends)
+        self.outb.free()
         self.device.close()
         if self._lock is not None:
             self._lock.close()
