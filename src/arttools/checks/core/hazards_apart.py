@@ -337,14 +337,14 @@ def _observe(job: tuple[tuple[str, str], str, list[int], range, str]) -> tuple[l
     if not len(pairs):
         return [], 0
     st, ra, rb = (np.load(Path(tmp) / f"{n}.npy", mmap_mode="r") for n in ("st", "a", "b"))
-    out = []
+    out: list[tuple[int, int, int, int]] = []
     for i in range(0, len(pairs), 16384):
         p = pairs[i:i + 16384]
         w = judge(which, group, p, np.asarray(st), (ra, rb))
         if w.any():  # (what a disturbed pair stores or where it jumps can spoil the other tests of its core)
             at = np.flatnonzero(w)
             w[at] = judge(which, group, p[at], np.asarray(st), (ra, rb), single=True)
-        out += [(*p[k].tolist(), int(w[k])) for k in np.flatnonzero(w)]
+        out += [(int(p[k, 0]), int(p[k, 1]), int(p[k, 2]), int(w[k])) for k in np.flatnonzero(w)]
     return out, len(pairs)
 
 
