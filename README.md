@@ -27,7 +27,8 @@ art-tools check --quick                # compares your NPU with the documentatio
 ## Checking your NPU
 
 The documentation and the simulator were measured on one chip, a Ryzen AI Max+ 395 (Strix Halo). **Strix Point and Krackan have not been tested**, and an edition of the core may well
-differ: a more precise `vtanh`, another latency, another rounding. `art-tools check` finds out:
+differ: a more precise `vtanh`, another latency, another rounding. One difference is known: on Krackan the integer multiplier's mode `0,0,0` (int8 x int4) gives
+[other results](https://artlite-project.github.io/isa/aie2p/instructions/vmul/#modes-that-no-intrinsic-uses) than the simulator, which computes what Strix Halo does. `art-tools check` finds out:
 
 ```bash
 art-tools check --list                 # the parts and the fact that each one shows

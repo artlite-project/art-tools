@@ -3,6 +3,7 @@ slot: vadd, vsub, vneg, vclr, vmov.d.
 
 A scalar register holds the configuration word ([configuration] below). Which x element meets which y element in which
 accumulator lane, for every accumulator mode, width mode and variant, is measured: ``multiplier_modes.json``. A word whose mode is not in the table adds no product.
+The table is Strix Halo's: mode 0,0,0 gives other results on Krackan ("Modes that no intrinsic uses" on the documentation's page of vmul).
 
 [configuration]  bit 0 zero_acc, bits 1-2 amode, bits 3-4 bmode, bits 5-7 variant, bit 8 y signed, bit 9 x signed, bit 10
 shift16, bit 11 negate the products, bits 12 and 13 negate the first and the second accumulator, bits 16-23 negate groups of
