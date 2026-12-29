@@ -17,6 +17,7 @@ Python >= 3.12 and numpy, nothing else.
 ```bash
 pip install -e '.[dev]'
 ruff check . && ty check && pytest           # seconds, no NPU
+git config core.hooksPath .githooks          # once: the same before every push, with the newest packages, as CI has them
 art-tools check --list
 art-tools check core/timing                  # one module on the NPU
 art-tools check --quick                      # every module, fewer tests

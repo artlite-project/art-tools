@@ -1,0 +1,14 @@
+#!/bin/sh
+# CI's checks before a push, with the newest packages as CI has them: they can be newer than those of the environment you work in. Seconds, no NPU.
+# Once per clone: git config core.hooksPath .githooks. To push without it: git push --no-verify.
+set -e
+cd "$(git rev-parse --show-toplevel)"
+env=$(git rev-parse --absolute-git-dir)/ci-env
+command -v uv >/dev/null || { echo "pre-push: there is no uv, nothing is checked" >&2; exit 0; }
+[ -x "$env/bin/python" ] || uv venv --quiet --python 3.12 "$env"
+export VIRTUAL_ENV="$env" PATH="$env/bin:$PATH"
+unset PYTHONPATH
+uv pip install --quiet --upgrade -e '.[dev]' || echo "pre-push: no newer packages (offline?), the checks use those of the last push" >&2
+ruff check .
+ty check
+pytest -q </dev/null
