@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "art-tools"
+version = "0.1.0"
+description = "Simulator, disassembler and hardware checks for AMD's AIE2P, the core of the Ryzen AI NPUs"
+readme = "README.md"
+license = "Apache-2.0 WITH LLVM-exception"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "The Artlite project" }]
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "ty>=1.5"]
+
+[project.scripts]
+art-tools = "arttools.cli:main"
+
+[project.urls]
+Documentation = "https://artlite-project.github.io/isa/"
+Source = "https://github.com/artlite-project/art-tools"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"arttools.isa.data" = ["*.json", "aie2p/*.json"]
+"arttools.npu" = ["design/*"]
+"arttools.checks" = ["programs/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 160
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "C4", "PIE", "PLE", "PLW"]
+ignore = ["E501", "E731", "E741", "B008", "SIM108", "PLW0603", "PLW2901", "RUF001", "RUF002", "RUF003"]
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.terminal]
+error-on-warning = true

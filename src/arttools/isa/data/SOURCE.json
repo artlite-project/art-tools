@@ -1,0 +1,19 @@
+{
+ "repository": "https://github.com/artlite-project/isa",
+ "commit": "c2acc0f2eb944381b2bb5074f2851b701b4ffc5c",
+ "files": {
+  "aie2p/builtins.json": "33d5769f2a70ff81e5f8a9e7a1b5fd20835fd57d390ad9e11f864c9b28b58862",
+  "aie2p/bundles.json": "f83acbf9dfd7373cd7e6734ec2afc9bd225949333f08b6e4d088f14a3d5a9420",
+  "aie2p/classes.json": "cb93548fe162e341f3209f8b2674b91788d91c94551f1af466759335e581c3ac",
+  "aie2p/function_tables.json": "52288096eda23ed2abd146bca1e7110f8813fd90c1a7fc0d85bc752b0c59415b",
+  "aie2p/hazards.json": "42abae2086aed56b1542c6c6317a9b6fe62cd5f7362288b2bfaa645e0d9eabf8",
+  "aie2p/instruction_tests.json": "d06f70c3cc2653a57618155c11954b959af2f6f5cbd77100a0a9fbec2df0588e",
+  "aie2p/instructions.json": "35f289194a6497e3225d7668db2bf485c692fbdfd3e7ce5f283db048f7f5b949",
+  "aie2p/multiplier_modes.json": "795f17133f1e6d3b09ef216de61ff9f902af15ef4aebfdc899f500682b6d7d88",
+  "aie2p/registers.json": "d659d98a056d342015bc7cff0423b149f05b7c3c090e7d6ab541db8460110895",
+  "aie2p/shuffle_modes.json": "f2e286e97add486af0c265f2e71b327f28c37b47d118bec330071be8b9860195",
+  "aie2p/sources.json": "5a4963b29fd6035bd90cde149ab0cc9a6aef859870be279048f66657de9fb244",
+  "aie2p/tile_events.json": "977d1095f13eefd3569bf762adaccda666e8c0c93976f8b4c2e31acee1b3f4a3",
+  "aie2p/tile_registers.json": "3e69a24feb508ad8d1a1e2197a1ed342881f428fc9c19ef4b75bca10ca994599"
+ }
+}
