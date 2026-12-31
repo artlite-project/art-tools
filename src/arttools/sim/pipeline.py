@@ -20,8 +20,11 @@ a private copy of the state, taken at t and refreshed operand by operand at thei
 when a result is due. Loads read memory in cycle 5 of the instruction (the issue cycle is cycle 1), before or after a store of the same cycle as the bank's
 arbiter decides; a store writes in cycle 5 (plain), 6 (push, flush), 7 (srs), 8 (push / flush with a conversion), 11 (8 and 16 bits: these rewrite the whole
 32-bit word that they read in cycle 5). A part-word store's address waits in a register that all of them share, from cycle 8 on (``Core.part``). It gets
-there through a stage that the late stores of the st slot (srs, push, flush) use in cycle 4: a part-word store that meets one there
+there through a stage that the late stores of the st slot (srs, push, flush) use in cycle 4: a part-word store that meets one there, 4 bundles in front of it,
 writes to the late store's address. The write shares the port of the st slot: the documentation, ``core/memory.md``.
+
+An access leaves the core with a bundle and is at its bank 4 cycles later: these cycles go on while the core waits for a link (``Core.access``), all other times
+stand still. A bank conflict stops both. ``lda.tm`` reads the timer in the cycle after the next bundle.
 
 All data sets must take the same path (asserted at each jump).
 
@@ -224,8 +227,7 @@ class Flight:
         self.stores = "mayStore" in flags and not self.tile
         self.partial = self.stores and store_time(ins.name) == STORE_AT + 6
         self.lines: np.ndarray | None = None  # (an lda.tm and an st.tm of one bundle: the address that both use)
-        self.word: np.ndarray | None = None  # (a part-word store: what it read, and the address it took from a late store)
-        self.place: np.ndarray | None = None
+        self.word: np.ndarray | None = None  # (a part-word store: what it read)
         ev: dict[int, list[tuple]] = {}
         for r in self.rd:
             if r.cycle > 1:
@@ -241,8 +243,8 @@ class Flight:
             ev.setdefault(t + LOAD_AT, []).append(("load", None))
         if self.stores:
             ev.setdefault(t + store_time(ins.name), []).append(("store", None))
-            if store_time(ins.name) != STORE_AT:
-                ev.setdefault(t + (PART_AT if self.partial else LATE_AT), []).append(("part", None))
+            if self.partial:
+                ev.setdefault(t + PART_AT, []).append(("part", None))
         self.events = ev
         self.link = link_of(ins.name)  # (the end of a link that it uses: linked.py)
         if self.link == "mcd" and not core.links and not get(self.s, "crMCDEn").any():
@@ -457,6 +459,7 @@ class Core:
         self.issued = 0
         self.unknown: set[str] = set()
         self.outputs: dict[int, Flight] = {}  # the last st.tm and vmov mcd by their time
+        self.late: dict[int, Flight] = {}  # the last vst.srs, pushes and flushes by theirs
         self.tile: dict[int, np.ndarray] = {}  # the tile's registers that lda.tm and st.tm use: offset -> uint32 [n]
         self.banks = Banks(self.n, banks)
         self.part = np.zeros(self.n, np.int64)  # the address of the last part-word store
@@ -469,8 +472,8 @@ class Core:
         self.watch: list[tuple[int, str, np.ndarray, int]] | None = None  # (time of issue, def, addresses, bytes) of every access
         self.links: dict[str, Cascade | Loopback | ControlPort] = {}  # the ends of its links: "ss", "ms", "scd", "mcd" (linked.py)
         self.waited = np.zeros(self.n, np.int64)  # cycles it stood still for them
-        self.waited_then = self.waited  # when the last bundle was issued
-        self.stood = 0  # cycles of the present wait in which the memory went on
+        self.stands = False  # whether the accesses of the next bundle's cycle are done and the bundle is not issued (``access``)
+        self.busy = -1 << 60  # the last cycle that they need (linked.py)
         self.head: tuple[np.ndarray, np.ndarray] = np.zeros(self.n, np.uint32), np.zeros(self.n, np.uint32)  # the word last at the head of the stream input, its TLAST
         self.place = np.zeros(self.n, np.int64)  # 16 * the core's number (``rig.CORES``): the headers hold the tile
         self.fetched: tuple[int, list[isa.I]] | None = None
@@ -508,9 +511,13 @@ class Core:
             self.fetched = pc, self.decode(pc, code)
         return self.fetched
 
-    def step(self) -> None:
-        """One bundle: what is due at this time, then the bundle the sequencer issues."""
+    def step(self, *, arrived: bool = False) -> None:
+        """One bundle: what is due at this time, then the bundle the sequencer issues, and the accesses that are at the memory in its cycle, if ``access``
+        has not done them (arrived)."""
         t = self.time
+        if arrived:
+            self.waited, self.stands = self.waited - 1, False
+        self._go_on()
         pc, ins = self.upcoming()
         self.fetched = None
         if self.model is not None:
@@ -520,12 +527,6 @@ class Core:
                 self.s[:, OFF[r][0]:OFF[r][0] + 4] = np.full((self.n, 1), v, np.uint32).view(np.uint8)
                 self.shown[r] = v
         due = self.agenda.pop(t, [])
-        self._accesses(due)
-        for f in self.counters:  # (a bank conflict of these accesses held back the last bundle, a wait for a link did not; lda.tm looks at the
-            if f.t + 1 + f.tile == t:  # timer a cycle after that)
-                f.clock, f.res = self.clock - np.uint64(t - f.t) - (self.waited - self.waited_then).astype(np.uint64), None
-        self.waited_then = self.waited.copy()
-        self.counters = [f for f in self.counters if f.t + f.tile >= t]
         self._land([(f, r) for f, what, r in due if what == "write" and r is not None and r.reg not in SEQUENCED])
         self.bypass = {k: x for k, x in self.bypass.items() if x[0] > t}
         for f, what, r in due:
@@ -561,6 +562,8 @@ class Core:
                     self.units = {k: x for k, x in self.units.items() if k[1] > t - 8} | {(unit, t): f}
             if CONV.match(i.name):
                 self.conv = f
+            if f.stores and not f.partial and store_time(i.name) != STORE_AT:
+                self.late = {k: x for k, x in self.late.items() if k > t - 8} | {t: f}
             if OUTPUT.match(i.name):
                 self.outputs = {k: x for k, x in self.outputs.items() if k > t - 8} | {t: f}
             if "cntr" in i.name or (f.tile and f.ins.name.startswith("LDA")):
@@ -599,35 +602,49 @@ class Core:
         self.seq.retire()
         self.time += 1
         self.issued += 1
+        if not arrived:
+            self._arrive()
+        for f in self.counters:  # (a bank conflict in its cycle holds back the bundle that reads the counter; lda.tm reads the timer a cycle after the next bundle)
+            if f.t + f.tile == t:
+                f.clock, f.res = self.clock - np.uint64(1 + f.tile), None
+        self.counters = [f for f in self.counters if f.t + f.tile > t]
         if self.model is not None:
             self.model.check()
 
-    def _accesses(self, due: list[tuple[Flight, str, Role | None]]) -> None:
-        """What of ``due`` concerns the memory."""
-        parts = sorted((f for f, what, _ in due if what == "part"), key=lambda f: f.partial)
-        if parts and parts[-1].partial:
-            self.part = parts[-1].result().raw
-            if not parts[0].partial:
-                parts[-1].place = parts[0].result().raw
-        if any(what in ("load", "store") for _, what, _ in due):
-            self._memory(due)
+    def _arrive(self) -> None:
+        """The accesses that are at the memory in this cycle: those of the bundle 4 cycles before."""
+        at = self.time + self.stands
+        due = self.agenda.get(at, [])
+        here = [x for x in due if x[1] in MEMORY]
+        if here:
+            self.agenda[at] = [x for x in due if x[1] not in MEMORY]
+        for f in (f for f, what, _ in here if what == "part"):
+            self.part = f.result().raw
+        if accesses := [x for x in here if x[1] != "part"]:
+            self._memory(accesses)
 
-    def meanwhile(self) -> int:
-        """A cycle in which the core waits for a link before its next bundle: the accesses of this cycle use the memory as without the wait. An access whose turn
-        is more than 4 cycles after the last bundle that was issued has not left the core yet and waits with it. Returns the cycles that a bank conflict adds (the
-        same for all data sets)."""
-        t = self.time + self.stood
-        if self.stood >= LOAD_AT:
-            return 0
-        self.stood += 1
-        due = self.agenda.get(t, [])
-        go = [x for x in due if x[1] in MEMORY]
-        if not go:
-            return 0
-        self.agenda[t] = [x for x in due if x[1] not in MEMORY]
+    def access(self) -> int:
+        """The accesses that are at the memory in the cycle in which the next bundle would be issued. ``step(arrived=True)`` issues it then; without it the core
+        waits in this cycle and the line to the memory goes on by a place. An access that comes more than 4 cycles after the last bundle that was issued has
+        not left the core yet and waits with it. Returns the cycles that a bank conflict adds, in which the line stands (the same for all data sets)."""
+        self._go_on()
+        self.stands = True
+        self.waited = self.waited + 1
         before = self.banks.stalls.copy()
-        self._accesses(go)
+        self._arrive()
+        if self.model is not None:
+            self.model.check()  # (of a wait that never ends too)
         return self._one((self.banks.stalls - before).astype(np.int64), "bank conflicts")
+
+    def _go_on(self) -> None:
+        """After a cycle of a wait: the accesses in the line come one cycle earlier against the core's bundles."""
+        if self.stands:
+            self.stands = False
+            for t in range(self.time + 2, self.time + LOAD_AT):
+                due = self.agenda.get(t, [])
+                if any(x[1] in MEMORY for x in due):
+                    self.agenda.setdefault(t - 1, []).extend(x for x in due if x[1] in MEMORY)
+                    self.agenda[t] = [x for x in due if x[1] not in MEMORY]
 
     def _shared_reads(self, ins: list[isa.I], flights: list[Flight], late: list[tuple[Flight, Role]]) -> None:
         """Readers that meet on one read port (``data_path.py``). late: what earlier instructions read in this cycle."""
@@ -798,7 +815,8 @@ class Core:
         before = self.banks.stalls.copy()
         turn = self.banks.cycle(want)
         if (waits := self.banks.stalls - before).any():
-            self.conflicts.append((self.time - LOAD_AT, waits))
+            f, what, _ = due[0]
+            self.conflicts.append((f.t + (0 if what == "load" else store_time(f.ins.name) - STORE_AT), waits))
         for a, data, mask in stores:
             self._store(a, data, mask)
         i = np.arange(self.n)[:, None]
@@ -819,8 +837,10 @@ class Core:
             f.frozen[k] = data  # ty: ignore[invalid-assignment]
 
     def place_of(self, f: Flight) -> np.ndarray:
-        """The address a part-word store writes to."""
-        return self.part if f.place is None else f.place
+        """The address a part-word store writes to: that of the late store of the st slot that it met on the way (by their bundles: a wait does not part
+        them), else what the shared register holds."""
+        met = self.late.get(f.t + PART_AT - LATE_AT)
+        return self.part if met is None else met.result().raw
 
     def _word(self, f: Flight, a: np.ndarray) -> np.ndarray:
         """The word a part-word store writes: the one it read, with its bytes at the place that the address ``a`` says."""

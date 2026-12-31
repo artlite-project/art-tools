@@ -100,6 +100,14 @@ def test_a_wait_that_never_ends() -> None:
     assert tile.ended and not tile.findings
 
 
+@pytest.mark.parametrize("behind", range(1, 6))
+def test_a_bad_store_behind_a_wait_that_never_ends(behind: int) -> None:
+    """The core stops before the sixth bundle; the stores of the bundles before it still go to memory."""
+    write = b(I("ST_dms_sts_idx_imm", src="r8", ptr="p1", imm=0))
+    _, tile = diagnose(program(movxm("p1", 0x24), movxm("r8", 1), *[NOP] * 8, b(I("MOV_lda", dst="r9")), *[NOP] * (behind - 1), write), limit=2000)
+    assert not tile.ended and any("a null pointer + 36" in f.text for f in tile.findings), tile.findings
+
+
 def test_firmware_log() -> None:
     line = "[FW LOG] [1] [ERR] [MGMNT]: ********** FW_Error_Internal_Addtl_Handler Module: 1, Type: 12, Arg: "
     halted, = explain_firmware(line + "0x72238004")

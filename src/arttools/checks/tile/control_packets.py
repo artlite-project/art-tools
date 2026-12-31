@@ -10,7 +10,7 @@ from ...npu.rig import CORES, DM, Rig, Write
 from ...sim.control_flow import change_of
 from ...sim.tile import Tile
 from ..accesses import BUS, LOOP, accesses, odd, offsets, packet, stream_header
-from ..code import COUNTER, NOP, Code, I, b, movxm
+from ..code import COUNTER, END, NOP, STORE, Code, I, assemble, b, movx, movxm
 from ..report import Report, part
 
 STATUS = 0x3FF30  # TILE_CONTROL_PACKET_HANDLER_STATUS: 0 stream header parity, 1 control header parity, 2 SLVERR, 3 TLAST at a wrong place
@@ -291,6 +291,28 @@ def header_instructions(r: Report) -> None:
     low = lambda k: out[:, k].astype(np.int64)
     r.arrays("cycles of a lock try: from the counter before the first word to the answer", low(9) - low(8) - 8, np.full(n, 23), where)
     r.arrays("cycles of the same count without a packet", low(11) - low(10), np.full(n, 9), where)
+
+
+@part
+def data_memory_cycle(r: Report) -> None:
+    """A packet's access to data memory is at the bank in the cycle of a load or store 10 bundles behind its last word: nearer ones come before it, later ones after
+    it, and at 10 the bank's arbiter decides; where the packet goes first the core loses a cycle."""
+    at, ds = 0x4000, range(1, 29)
+    header, load, store = I("MOV_PH_mMStream_tlast_imm", id="r2", pcktType=0), I("LDA_dms_lda_idx_imm", dst="r6", ptr="p1", imm=0), I("ST_dms_sts_idx_imm", src="r5", ptr="p1", imm=0)
+    begin, end = I(COUNTER, dst="l5"), I(COUNTER, dst="l6")
+    head = [*[movx(k, v) for k, v in {"p0": DM, "p1": DM + at, "r2": 0, "r3": 5, "m3": at, "r4": 0xCAFE, "r5": 0xBEEF}.items()], 8]
+    control = {op: I(name, addr="m3", nw=0, op=op, id="r3") for op, name in ((0, "MOV_CPH_mMStream_tlast_imm"), (1, "MOV_CPH_tlast"))}
+    for what, last, access, answer, value in (("a packet that writes and a load", [control[0], [I("MOV_tlast", src="r4"), begin]], load, [], 0xCAFE),
+                                              ("a packet that reads and a store", [[control[1], begin]], store, [I("MOV_lda", dst="r7"), I("MOV_lda", dst="r6"), 10], 7)):
+        for turns in range(4):  # (loads before, for other states of the arbiter)
+            codes = [assemble([*head, *[load] * turns, 8, header, *last, *([d - 1] if d > 1 else []), access, 44 - d, end, *answer, 8,
+                               *[I(STORE, src=reg, ptr="p0", imm=4) for reg in ("r6", "r10", "r12")], *END]) for d in ds]
+            with Rig() as rig:
+                out = rig.run(codes, None, out_len=64, setup=[*LOOP, (-1, at, 7)], after=UNDO).view(np.uint32)
+            second = out[:, 0] == value  # (the core's access came after the packet's; a packet's read finds the 7 if the store came later)
+            lost = out[:, 2].astype(np.int64) - out[:, 1] - 45
+            r.arrays(f"{what}, {turns} loads before: (the core's access is the second one, cycles that it loses)", np.stack([second, lost], 1),
+                     np.array([(d > 10, 0) if d != 10 else (lost[9] == 1, int(second[9])) for d in ds]), lambda k: f"distance {ds[k]}")
 
 
 # --- the rate ------------------------------------------------------------------------------------------------------------

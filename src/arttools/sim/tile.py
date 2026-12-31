@@ -311,7 +311,7 @@ class ControlPort:
     """The tile's control port (``TileControl`` of the stream switch) as the far end of the core's stream output and input. Every word of a packet is
     taken one a cycle; after a packet's last word the port is busy for ``BUSY`` cycles, so that packets in a row cost the cycles of the
     documentation, ``tile/control-packets.md``. The access is ``WRITE`` / ``READ`` cycles after the last word, a read's first answer word can be read ``ANSWER`` cycles
-    after it."""
+    after it. In data memory the core's access of the same cycle goes first, as the bank usually decides."""
 
     REWRITE = 4  # cycles from the first to the second access of a program memory write of less than 4 words
     WRITE, READ, ANSWER = 12, 12, 25  # cycles after the port takes a packet's last word (ANSWER: 23 cycles for a lock try)

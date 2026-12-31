@@ -26,6 +26,9 @@ from ..fuzz import fuzz
 from ..report import Report, part
 from ..scope import HOST_STOP, scope
 from ..work import spread
+from .link_timing import BODY, SAME_BANK, SETUP, TO_ONE_BANK, WAITS, Test, arranged, body, issue_cycles, laid, vectors
+from .streams import IDLE
+from .streams import program as whole
 
 EVENT = events("core")
 NAMED = {"memory stall": "MEMORY_STALL", "stream stall": "STREAM_STALL", "cascade stall": "CASCADE_STALL", "lock stall": "LOCK_STALL",
@@ -460,6 +463,39 @@ def groups(r: Report) -> None:
         rig.run([alone([])], None, out_len=64, cycles=1 << 12, setup=counting([("GROUP_STALL", "memory stall", "GROUP_STALL", "memory stall")]))
         now = counts(rig, 1)[0]
         r.equal("with the reset's members 22 counts all cycles of a program without a stall", (now[0] > 1000, int(now[1])), (True, 0))
+
+
+@part
+def stalls_that_overlap(r: Report) -> None:
+    """A bank conflict during a wait is counted twice, as a memory stall in each of its cycles and as a stall of the wait; GROUP_STALL counts such a cycle once,
+    so its count is the time that the core loses."""
+    members = ("memory stall", "GROUP_STALL")
+    setup = lambda event: [*counting([(event, *members, "lock acquire")] * 32), (-1, STALLS, 0xF)]
+    tests: list[Test] = [(w, ((d, x),), ()) for w in range(9) for d in range(-3, 9) for x in (1, 2)]
+    tests = [t for t in tests if body(t) is not None]
+    codes = [whole([*TO_ONE_BANK, *[x or 1 for x in body(t) or []], 24]) for t in tests]
+    got = []
+    with Rig() as rig:
+        for k in range(0, len(codes), 32):
+            some = codes[k:k + 32]
+            rig.run([*some, *[IDLE] * (32 - len(some))], None, out_len=64, cycles=1 << 12, setup=[*LOOPBACK, *setup("stream stall")],
+                    after=[(-1, STALLS, ALL_STALLS)])
+            got.append(counts(rig, len(some))[:, :3])
+    # (a conflict in front of the stop delays the core, so that the word is nearer)
+    want = [(w if d >= 2 else max(0, w - x), x, issue_cycles(t) - BODY) for t in tests for w, ((d, x),), _ in [t]]
+    r.arrays("a stream read that waits and one conflict: cycles of the stream stall, of the memory stall, of the group", np.concatenate(got), np.array(want),
+             lambda k: f"a wait of {tests[k][0]} cycles, the conflict (distance, cycles) {tests[k][1][0]}")
+    for what, w in WAITS.items():
+        event = "lock stall" if what == "acq" else "stream stall" if w.setup[:1] == LOOPBACK[:1] else "cascade stall"
+        free = [[i for i in SAME_BANK if d or i.slot != w.ins.slot][:2] for d in range(w.stop)]
+        programs, places = arranged(w, [whole([*TO_ONE_BANK, *SETUP, *w.before, 30, *laid((0, w.ins), *((d, i) for i in two)), 40]) for d, two in enumerate(free)])
+        with Rig() as rig:
+            rig.run(programs, vectors(), out_len=64, cycles=1 << 14, setup=[*w.setup, *setup(event)], late=w.late, after=[(-1, STALLS, ALL_STALLS)])
+            got = counts(rig)[places]
+        # (an access is at its bank 4 cycles after its bundle: before the core stops or after it)
+        r.arrays(f"{what} waits long, a conflict of a bundle behind it: (it waits, cycles of the memory stall, of the group beyond the {event})",
+                 np.stack([got[:, 0] > 500, got[:, 1], got[:, 2] - got[:, 0]], 1).astype(np.int64), np.array([[1, 1, d < w.stop - 4] for d in range(w.stop)]),
+                 lambda k: f"distance {k}")
 
 
 @part

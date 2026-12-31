@@ -18,12 +18,14 @@ from ... import isa
 from ...isa import I
 from ...isa.state import DM
 from ...npu.links import CASCADE, LOOPBACK
-from ...npu.rig import CORE_LOCK, Rig
+from ...npu.rig import CORE_LOCK, TIMER_LOW, Rig
 from ...sim import linked
 from ...sim.pipeline import STORE_AT, Core, store_time
-from ..code import COUNTER, movx
+from ..accesses import BUS, TM
+from ..code import COUNTER, END, STORE, movx
 from ..report import Report, part
 from ..work import spread
+from .locks import lock_at, lock_values
 from .streams import (
     DRAIN,
     ENABLE,
@@ -327,6 +329,7 @@ def frozen_pipeline(r: Report) -> None:
 
 # --- the memory during a wait ------------------------------------------------------------------------------------------
 
+LOCKS_OVERFLOW = 0x1F120  # a bit for each lock that a release took above 63: writing 1 repairs it
 PLACE, VECTOR = 0x1000, 0x800  # in data memory: the word that the accesses use, 64 bytes of ones
 OLD, NEW = 0x01010104, 0x02020202  # what the word holds before the wait, and what it gets during the wait
 SETUP = [*ENABLE, *HEAD, movx("p1", DM + PLACE), movx("p2", DM + PLACE + 64), movx("p3", DM + VECTOR), movx("r1", 0x03030303), movx("r26", -64), movx("r24", 0),
@@ -354,6 +357,11 @@ class Wait:
     late: list = dataclasses.field(default_factory=list)
     partner: list = dataclasses.field(default_factory=list)
 
+    @property
+    def receives(self) -> bool:
+        """Whether it waits for a cascade word (from the core above it)."""
+        return bool(self.partner) and self.ins.name != send().name
+
 
 WAITS = {"acq": Wait(I("ACQ_mLockId_imm", id=49, s1="r5"), 4, setup=[(-1, CORE_LOCK + 16, 0)], late=[(-1, CORE_LOCK + 16, 1)]),
          "mov r, ss": Wait(read("r9"), 6, before=[write("r1"), write_last("r1"), 60], setup=LOOPBACK[:3], late=LOOPBACK[3:]),
@@ -370,23 +378,48 @@ def around(w: Wait, access: I) -> tuple[list[int], list[bytes]]:
     return ds, [program([*SETUP, *w.before, 30, *placed(w.ins, access, d), 20, store("r7"), 20]) for d in ds]
 
 
+def arranged(w: Wait, codes: list[bytes], *, change: list | None = None, ends: bool = True) -> tuple[list[bytes], list[int]]:
+    """The programs of the 32 cores and which of them run ``codes``, in which the core waits at w's instruction. ends: a partner at a cascade's other end does
+    its part after about 1500 cycles, ``change`` before it."""
+    places = (EVEN if w.receives else ODD)[:len(codes)]
+    programs = [program([*ENABLE, 1500, *(change or []), *w.partner, 20]) if w.partner and ends else IDLE] * 32
+    for k, p in zip(places, codes, strict=True):
+        programs[k] = p
+    return programs, places
+
+
+def served(w: Wait, codes: list[bytes], data: np.ndarray, *, change: list | None = None, setup: list | None = None, late: list | None = None,
+           ends: bool = True) -> np.ndarray:
+    """The data memories [n, bytes] of the cores that run ``codes``, whose wait the host or the partner ends. change: what the partner does before that. setup,
+    late: more register writes before the programs and just before the host ends the wait. Not ends: the cores still wait when their memory is read."""
+    programs, places = arranged(w, codes, change=change, ends=ends)
+    with Rig() as rig:
+        return rig.run(programs, data, out_len=data.shape[1], cycles=1 << 14, setup=[*w.setup, *(setup or [])],
+                       late=[*(late or []), *w.late] if w.late and ends else [], leave=not ends)[places]
+
+
+def vectors(n: int = PLACE + 128) -> np.ndarray:
+    """Data memories with what ``SETUP`` loads."""
+    data = np.zeros((32, n), np.uint8)
+    data[:, VECTOR:VECTOR + 64] = 1
+    return data
+
+
+def laid(*items: tuple[int, I]) -> list:
+    """Bundles with these instructions at these distances."""
+    ds = [d for d, _ in items]
+    return [[i for d, i in items if d == t] or 1 for t in range(min(ds), max(ds) + 1)]
+
+
 def in_wait(w: Wait, access: I, *, ends: bool) -> tuple[list[int], np.ndarray]:
     """The distances and the data memories [n, bytes]. ends: the word at PLACE is changed during the wait, by the host or by the core that then ends it; else
     the core waits until its memory is read, still enabled."""
     ds, codes = around(w, access)
-    receives = w.ins.name != send().name and bool(w.partner)
-    places = (EVEN if receives else ODD)[:len(ds)]
-    change = [movx("p5", (0x40000 if receives else NORTH) + PLACE), movx("r2", NEW), 8, I("ST_dms_sts_idx_imm", src="r2", ptr="p5", imm=0), 50]
-    programs = [program([*ENABLE, 1500, *change, *w.partner, 20]) if ends and w.partner else IDLE] * 32
-    for k, p in zip(places, codes, strict=True):
-        programs[k] = p
-    data = np.zeros((32, PLACE + 128), np.uint8)
-    data[:, VECTOR:VECTOR + 64] = 1
+    change = [movx("p5", (0x40000 if w.receives else NORTH) + PLACE), movx("r2", NEW), 8, I("ST_dms_sts_idx_imm", src="r2", ptr="p5", imm=0), 50]
+    data = vectors()
     if ends:
         data[:, PLACE:PLACE + 4].view(np.uint32)[:] = OLD
-    late = [*[(k, PLACE, NEW) for k in places], *w.late] if ends and w.late else []
-    with Rig() as rig:
-        return ds, rig.run(programs, data, out_len=PLACE + 128, cycles=1 << 14, setup=w.setup, late=late, leave=not ends)[places]
+    return ds, served(w, codes, data, change=change, late=[(k, PLACE, NEW) for k in ODD[:len(ds)]], ends=ends)
 
 
 @part
@@ -412,6 +445,173 @@ def loads_during_a_wait(r: Report) -> None:
         want = [NEW if d <= last else (OLD if d < w.stop else NEW) & ~0xFF | 3 for d in ds]
         r.arrays(f"{what}: the word that an st.s8 at this distance leaves (the word changes during the wait)", out[:, PLACE:PLACE + 4].copy().view(np.uint32)[:, 0],
                  np.array(want, np.uint32), lambda k, ds=ds: f"distance {ds[k]}")
+
+
+@part
+def byte_stores_that_meet_across_a_wait(r: Report) -> None:
+    """Which stores meet in the store pipeline is a matter of bundles, wherever a wait falls between them: a byte store does not reach its own address if a push,
+    a flush or a ``vst.srs`` stands 4 bundles behind it (they meet in the late address stage), if another byte store stands 1 to 3 bundles behind it, or if a
+    store behind it writes in its cycle."""
+    write_ = store_time("ST_s8_idx_imm")
+    late = [name for name, ins in ON_THE_WAY.items() if name.startswith("vst.")]
+    pairs_ = {(name, d): (d == 4 and name in late) or d == write_ - store_time(ON_THE_WAY[name].name) for name in ("st", *late) for d in r.pick((3, 4, 5, 6), (4, 6))}
+    pairs_ |= {("st.s8", d): d < 4 for d in r.pick((1, 2, 3, 4, 5, 6), (3, 4))}
+    first_ = I("ST_s8_idx_imm", src="r1", ptr="p5", imm=0)  # (r1, as in the others: two registers would meet at the read port)
+    for what, w in WAITS.items():
+        for (name, apart), meet in pairs_.items():
+            second = ON_THE_WAY[name]
+            ds = [d for d in AROUND if (d or w.ins.slot != first_.slot) and (d + apart or w.ins.slot != second.slot)]
+            codes = [program([*SETUP, movx("p5", DM + PLACE + 0x40), *w.before, 30, *laid((0, w.ins), (d, first_), (d + apart, second)), 20])
+                     for d in ds]
+            out = served(w, codes, vectors())
+            r.arrays(f"{what}, an st.s8 and a {name} {apart} bundles behind it: whether the byte arrives at its own address", out[:, PLACE + 0x40] == 3,
+                     np.full(len(ds), not meet), lambda k, ds=ds: f"the st.s8 at distance {ds[k]}")
+
+
+@part
+def tile_registers_during_a_wait(r: Report) -> None:
+    """``lda.tm`` and ``st.tm`` use their register in the cycle after the next bundle: in the last bundle before the core stops they wait with it, one bundle
+    earlier they do not."""
+    lock = 4  # (its value is the register: it survives the core's reset, and the next program reads it)
+    head = [*SETUP, movx("p5", TM + lock_at(lock)), movx("r2", 9), 8]
+    write_, read_ = I("ST_TM_idx_imm", src="r2", ptr="p5", imm=0), I("LDA_TM_idx_imm", dst="r7", ptr="p5", imm=0)
+    for what, w in WAITS.items():
+        ds = [d for d in AROUND if d or w.ins.slot != write_.slot]
+        codes = [program([*head, *w.before, 30, *placed(w.ins, write_, d), 20]) for d in ds]
+        programs, places = arranged(w, codes, ends=False)
+        with Rig() as rig:
+            rig.run(programs, vectors(), out_len=64, cycles=1 << 13, setup=[*w.setup, (-1, BUS, 1), (-1, lock_at(lock), 0)], leave=True)
+            got = lock_values(rig)[places, lock]
+        r.arrays(f"{what} waits for ever: the register after an st.tm of 9 at this distance", got, np.array([9 if d < w.stop - 1 else 0 for d in ds]),
+                 lambda k, ds=ds: f"distance {ds[k]}")
+        if w.late:  # (the host changes the register, then ends the wait)
+            ds = [d for d in AROUND if d or w.ins.slot != read_.slot]
+            out = served(w, [program([*head, *w.before, 30, *placed(w.ins, read_, d), 20, store("r7"), 20]) for d in ds], vectors(),
+                         setup=[(-1, BUS, 1), (-1, lock_at(lock), 1)], late=[(-1, lock_at(lock), 2)])
+            r.arrays(f"{what}: an lda.tm at this distance gets the register's value from before (1) or after the wait (2)",
+                     out[:, :4].copy().view(np.uint32)[:, 0], np.array([1 if d < w.stop - 1 else 2 for d in ds], np.uint32), lambda k, ds=ds: f"distance {ds[k]}")
+    ds, wait = [1, 2, 3], WAITS["acq"]
+    break_ = [movx("r6", 1), I("REL_mLockId_imm", id=49, s1="r6"), 20]  # (from 63: the sum leaves the range, the value is 0 then)
+    for what, register, value, change, before in (("whose lock an st.tm behind it gives", lock_at(1), 1, -1, []),
+                                                  ("of a broken lock that an st.tm behind it repairs", LOCKS_OVERFLOW, 2, 0, break_)):
+        codes = [program([*SETUP, movx("p5", TM + register), movx("r2", value), movx("r5", change), movx("r7", 1), 8, *before, *placed(wait.ins, write_, d), 20,
+                          store("r7"), 20]) for d in ds]
+        out = served(dataclasses.replace(wait, late=[]), codes, vectors(), setup=[(-1, BUS, 1), (-1, lock_at(1), 63 if before else 0)])
+        r.arrays(f"an acq {what}: whether the core goes on", out[:, 0], np.array([d < wait.stop - 1 for d in ds], np.uint8),
+                 lambda k: f"the st.tm at distance {ds[k]}")
+
+
+# --- bank conflicts during a wait -------------------------------------------------------------------------------------
+
+READ, BODY = 14, 40  # of a test: the bundle of the stream read, how many bundles it has
+WINDOW = 14  # so many bundles in a row store the cycle counter, in l0 .. l13
+STOP = WAITS["mov r, ss"].stop
+SAME_BANK = [I("VLDA_dmx_lda_x_idx_imm", dst="x8", ptr="p4", imm=0), I("VLDB_dmx_ldb_x_idx_imm", dst="x9", ptr="p5", imm=0), I(STORE, src="r30", ptr="p6", imm=0)]
+TO_ONE_BANK = [*[movx(p, DM + 0x4000) for p in ("p4", "p5", "p6")], movx("r30", 77), 16]  # what they need
+Test = tuple[int, tuple[tuple[int, int], ...], tuple[tuple[int, I], ...]]  # how long the read waits, (distance, cycles) of the conflicts, (distance, instruction)
+
+
+def body(test: Test) -> list[list[I]] | None:
+    """The bundles of a test: a stream read whose word comes so late that it waits, and around it bundles whose accesses meet in one bank. None if the slots do
+    not suffice."""
+    wait, conflicts, others = test
+    rows: list[list[I]] = [[] for _ in range(BODY)]
+    rows[READ + STOP + wait - (linked.Loopback.READY + 1)].append(write_last("r30"))  # (the word is in the loopback one cycle behind the write's issue)
+    rows[READ].append(read("r31"))
+    for d, ins in others:
+        rows[READ + d].append(ins)
+    for d, cycles in conflicts:
+        slots = {i.slot for i in rows[READ + d]}
+        free = [i for i in SAME_BANK if i.slot not in slots]
+        if len(free) <= cycles:
+            return None
+        rows[READ + d] += free[:cycles + 1]
+    return rows
+
+
+def conflicting(rng: np.random.Generator, n: int) -> list[Test]:
+    """Every single conflict around every wait of up to 9 cycles, and n tests with several."""
+    around_ = range(-8, 12)
+    tests: list[Test] = [(w, ((d, x),), ()) for w in range(10) for d in around_ for x in (1, 2)]
+    for _ in range(n):
+        p = rng.choice([0.2, 0.4, 0.7])
+        tests.append((int(rng.integers(14)), tuple((d, int(rng.integers(1, 3))) for d in around_ if rng.random() < p), ()))
+    return [t for t in tests if body(t) is not None]
+
+
+def on_both(r: Report, pieces: list[list], words: int) -> tuple[np.ndarray, np.ndarray]:
+    """uint32 [pieces, words]: what the pieces, which store so many words each at p7, leave on the NPU and in the simulator; they run one after the other, as
+    many in a program as its memory holds."""
+    head = [movx("p7", DM), movx("p3", TM + TIMER_LOW), *TO_ONE_BANK]
+    programs, held = [isa.program(head, pad=False)], [0]
+    for piece in pieces:
+        x = isa.program(piece, pad=False)
+        if len(programs[-1]) + len(x) > 0x3E00:
+            programs.append(isa.program(head, pad=False))
+            held.append(0)
+        programs[-1] += x
+        held[-1] += 1
+    programs = [x + isa.program(END) for x in programs]
+    programs = [x.ljust(-(-len(x) // 16) * 16, b"\0") for x in programs]
+    simulated = list(spread(looped, programs))
+    npu = []
+    with Rig() as rig:
+        for a in range(0, len(programs), 31):  # (none on the last core, whose timer the rig polls)
+            some = programs[a:a + 31]
+            npu += list(rig.run([*some, *[IDLE] * (32 - len(some))], None, out_len=4 * words * max(held), cycles=1 << 15,
+                                setup=[*LOOPBACK, (-1, BUS, 1)]).view(np.uint32)[:len(some)])
+    r.note(f"{len(pieces)} pieces in {len(programs)} programs")
+    stored = lambda memories: np.concatenate([x[:n * words] for x, n in zip(memories, held, strict=True)]).reshape(-1, words)
+    return stored(npu), stored(simulated)
+
+
+def looped(code: bytes) -> np.ndarray:
+    """The data memory (uint32) that a program with its own loopback leaves in the simulator."""
+    core = Core(code, np.zeros((1, 1 << 16), np.uint8))
+    core.links = dict.fromkeys(("ms", "ss"), linked.Loopback())
+    assert not linked.run([core], limit=1 << 16), "waits for ever"
+    return core.dm[0].copy().view(np.uint32)
+
+
+def issue_cycles(test: Test) -> int:
+    """How many cycles the bundles of a test take in the simulator."""
+    rows = body(test) or []
+    x = looped(isa.program([movx("p7", DM), *TO_ONE_BANK, count("l0"), *[x or 1 for x in rows], count("l1"), 8, I(STORE, src="r0", ptr="p7", imm=4),
+                            I(STORE, src="r2", ptr="p7", imm=4), *END]))
+    return int(x[1]) - int(x[0]) - 1
+
+
+@part
+def conflicts_during_a_wait(r: Report) -> None:
+    """The accesses of the bundles in front of a wait reach their banks one bundle a cycle, also during the wait: a bank conflict that ends before the word comes
+    costs nothing, and one that goes on after it holds the core, and the accesses behind it, until its last cycle."""
+    tests = conflicting(r.rng("conflicts during a wait"), r.pick(1500, 150))
+    windows = [range(a, min(a + WINDOW, BODY)) for a in range(0, BODY - 1, WINDOW - 1)]
+    pieces = []
+    for test in tests:
+        for window in windows:
+            rows = body(test) or []
+            for n, t in enumerate(window):
+                rows[t].append(count(f"l{n}"))
+            pieces.append([*[x or 1 for x in rows], 14, *[I(STORE, src=f"r{2 * n}", ptr="p7", imm=4) for n in range(WINDOW)], 24])
+    npu, simulated = ((x - x[:, :1]).reshape(len(tests), -1) for x in on_both(r, pieces, WINDOW))
+    r.arrays("in which cycle each bundle is issued", npu, simulated, lambda k: f"a wait of {tests[k][0]} cycles, conflicts (distance, cycles) {tests[k][1]}")
+
+
+@part
+def timer_during_a_wait(r: Report) -> None:
+    """An ``lda.tm`` of the tile's timer reads it in the cycle after the next bundle is issued, whatever holds that bundle back: a wait, a bank conflict or both."""
+    load = I("LDA_TM_idx_imm", dst="r28", ptr="p3", imm=0)
+    tests: list[Test] = [(w, c, ((d, load),)) for w in range(8) for d in (-2, 1, 2, 3, 4, 5, 6) for c in ((), *[((a, x),) for a in range(-4, 8) for x in (1, 2)])]
+    tests = [t for t in tests if body(t) is not None]
+    pieces = []
+    for test in tests:
+        rows = body(test) or []
+        rows[READ + test[2][0][0]].append(count("l0"))
+        pieces.append([*[x or 1 for x in rows], 14, I(STORE, src="r0", ptr="p7", imm=4), I(STORE, src="r28", ptr="p7", imm=4), 10])
+    npu, simulated = ((x[:, 1] - x[:, 0]).astype(np.int32) for x in on_both(r, pieces, 2))
+    r.arrays("the timer minus the cycle counter of the same bundle", npu, simulated,
+             lambda k: f"a wait of {tests[k][0]} cycles, conflicts {tests[k][1]}, the lda.tm at distance {tests[k][2][0][0]}")
 
 
 @part
@@ -619,13 +819,14 @@ SOURCE = 0x8000  # and its first data
 LATER = 205  # cycles from the start of a core to that of the next one, about
 LOGS = 10  # l0 .. l9 hold counters
 DELAY = 4  # bundles from a read of the counter to its store
+LOADS = {"lda": "VLDA_dmx_lda_x_idx_imm", "ldb": "VLDB_dmx_ldb_x_idx_imm"}
 
 
 class Writer:
     """Bundles of a program and what it stores where."""
 
     def __init__(self, regs: dict[str, int]):
-        self.code: list = [movx(k, v) for k, v in {"p0": DM, "p1": DM + VECTORS, **regs}.items()] + [8]
+        self.code: list = [movx(k, v) for k, v in {"p0": DM, "p1": DM + VECTORS, "p3": DM + SOURCE, **regs}.items()] + [8]
         self.logs: deque[tuple[int, int]] = deque()  # (the bundle that read the counter, its register)
         self.free = deque(range(LOGS))
         self.at = 0  # stored words
@@ -633,9 +834,13 @@ class Writer:
         self.counters: list[int] = []  # which of the stored words are counters
         self.bundle = 0
 
-    def add(self, ins: list[I], rng: np.random.Generator, data: list[str]) -> None:
-        """A bundle with ``ins`` and what its free slots can log: the counter, a counter read before, one of ``data``."""
+    def add(self, ins: list[I], rng: np.random.Generator, data: list[str], loads: float = 0) -> None:
+        """A bundle with ``ins`` and what its free slots can log: the counter, a counter read before, one of ``data``. loads: how often a free slot loads;
+        the loads and the stores of the log meet in a few banks."""
         ins, slots = list(ins), {i.slot for i in ins}
+        for slot, load in LOADS.items() if loads else ():
+            if slot not in slots and rng.random() < loads:
+                ins.append(I(load, dst="x6" if slot == "lda" else "x7", ptr=str(rng.choice(["p0", "p3", "p3"])), imm=int(rng.choice([0, 0, 64]))))
         if "st" not in slots:
             if self.logs and self.logs[0][0] + DELAY <= self.bundle and (len(self.free) < 3 or rng.random() < 0.7 or not data):
                 k = self.logs.popleft()[1]
@@ -669,7 +874,7 @@ class Writer:
         return code + isa.program([I("J_lng", i=len(code)), 5])
 
 
-def loopback_program(rng: np.random.Generator, length: int = 160) -> tuple[bytes, list[int], int]:
+def loopback_program(rng: np.random.Generator, length: int = 160, loads: float = 0) -> tuple[bytes, list[int], int]:
     """A random program of stream moves in the bundles of a program that logs the counter: (program, which stored words are counters, stored words)."""
     w = Writer({"r28": int(rng.integers(2)), **{f"r{k}": int(rng.integers(1 << 31)) for k in range(20, 28)}})
     w.code += [write_last("r20"), 1, read("r24"), 30]  # (a failed read returns the last word: this one)
@@ -691,7 +896,7 @@ def loopback_program(rng: np.random.Generator, length: int = 160) -> tuple[bytes
                 taken += done > taken
         if rng.random() < 0.15:
             ins.append(mv(f"r{rng.integers(20, 24)}", str(rng.choice(["srSS0", "srMS0"]))))
-        w.add(ins, rng, [f"r{k}" for k in range(20, 28)])
+        w.add(ins, rng, [f"r{k}" for k in range(20, 28)], loads)
     return w.build(), w.counters, w.at
 
 
@@ -711,8 +916,8 @@ class Endless(linked.Cascade):
         return True
 
 
-def member(rng: np.random.Generator, *, sends: float, receives: float, length: int = 150) -> Writer:
-    """The program of one core of a column: how often its bundles send and receive."""
+def member(rng: np.random.Generator, *, sends: float, receives: float, loads: float = 0, length: int = 150) -> Writer:
+    """The program of one core of a column: how often its bundles send, receive and load."""
     w = Writer({"p2": DM + SOURCE, "r20": 0, "r21": 1, "r22": 2, "r23": 3, "r31": 0, **{f"r{k}": int(rng.integers(1 << 31)) for k in range(24, 28)}})
     w.code += [I("VLDA_dmx_lda_x_idx_imm", dst=f"x{k}", ptr="p2", imm=64 * k) for k in range(8)] + [8]
     w.code += [I("VMOV_alu_mv_mv_x", dst=f"bm{h}{k}", src=f"x{(k + j) % 8}") for k in range(5) for j, h in enumerate(("ll", "lh", "hl", "hh"))]
@@ -733,7 +938,7 @@ def member(rng: np.random.Generator, *, sends: float, receives: float, length: i
         if rng.random() < 0.12:
             ins.append(mv("r31", f"r{rng.integers(20, 24)}") if rng.random() < 0.6 else mv(str(rng.choice(["crSCDEn", "crMCDEn"])),
                                                                                            f"r{rng.choice([20, 21, 21])}"))
-        w.add(ins, rng, [*vectors, "r31"])
+        w.add(ins, rng, [*vectors, "r31"], loads)
     return w
 
 
@@ -755,15 +960,15 @@ def memory(seed: tuple[int, int]) -> np.ndarray:
 Member = tuple[bytes, list[int], int, int]  # program, which stored words are counters, stored words, stored vectors
 
 
-def column(seed: tuple[int, int]) -> list[Member]:
-    """Programs of two to four cores of a column, the lowest first: the top one sends, the others receive and pass on."""
+def column(seed: tuple[int, int], loads: float = 0) -> list[Member]:
+    """Programs of two to four cores of a column, the lowest first: the top one sends, the others receive and pass on. loads: how often a free slot loads."""
     rng = np.random.default_rng([2, *seed])
     n, out, dm = int(rng.choice([2, 2, 2, 3, 4])), [], memory(seed)
     need = 0
     for k in range(n):
         density = rng.choice([0.05, 0.2, 0.5, 0.8], 2)
         while True:
-            w = member(rng, sends=density[0] if k else 0, receives=density[1] if k < n - 1 else 0)
+            w = member(rng, sends=density[0] if k else 0, receives=density[1] if k < n - 1 else 0, loads=loads)
             counted = moves_of(copy.deepcopy(w).build(), dm[k])
             if counted["mcd"] <= need + 2 * bool(k):
                 break
@@ -787,28 +992,36 @@ def together(codes: list[bytes], dm: np.ndarray, start: list[int]) -> list[Core]
     return column_
 
 
-def clocks(n: list[int], todo: list[dict[int, list[str]]], start: list[int]) -> list[list[int]]:
-    """A model of the waits alone: in which cycle each core issues each bundle. todo: bundle -> what has to be taken ("scd") or given ("mcd") before it."""
+def clocks(n: list[int], todo: list[dict[int, list[str]]], conflicts: list[dict[int, int]], start: list[int]) -> list[list[int]]:
+    """A model of the clocks alone: in which cycle each core issues each bundle. todo: bundle -> what has to be taken ("scd") or given ("mcd") before it.
+    conflicts: bundle -> the cycles that a bank conflict of its accesses adds, 4 places behind it in the line to the memory."""
     ready: list[deque[int]] = [deque() for _ in n]  # (link k: from core k + 1 to core k)
     freed: list[deque[int]] = [deque() for _ in n]
-    cycle_, out, now = list(start), [[] for _ in n], min(start)
+    out: list[list[int]] = [[] for _ in n]
+    now, busy = min(start), [s - 1 for s in start]
+    line: list[deque[int]] = [deque([0] * 4) for _ in n]
     left, due = len(n), [list(x.get(0, ())) for x in todo]
     while left:
         for k, x in enumerate(out):
-            if len(x) == n[k] or cycle_[k] > now:
+            if len(x) == n[k] or start[k] > now:
                 continue
-            cycle_[k] = now + 1
+            if now > busy[k]:
+                busy[k] = now + line[k].popleft()
+                line[k].append(0)
             if "mcd" in due[k]:
                 while freed[k - 1] and freed[k - 1][0] <= now:
                     freed[k - 1].popleft()
                 if len(ready[k - 1]) + len(freed[k - 1]) < linked.Cascade.WORDS:
                     ready[k - 1].append(now + linked.Cascade.READY)
                     due[k].remove("mcd")
+            if now < busy[k]:
+                continue
             if "scd" in due[k] and "mcd" not in due[k] and ready[k] and ready[k][0] <= now:
                 ready[k].popleft()
                 freed[k].append(now + linked.Cascade.FREED)
                 due[k].remove("scd")
             if not due[k]:
+                line[k][-1] = conflicts[k].get(len(x), 0)
                 x.append(now)
                 left -= len(x) == n[k]
                 due[k] = list(todo[k].get(len(x), ()))
@@ -828,20 +1041,26 @@ def starts(col: list[Member], column_: list[Core], logs: list[np.ndarray]) -> li
         todo.append(d)
         where.append([k for k, (_, _, ins) in enumerate(isa.decode(code)) if any(i is not None and i.name == COUNTER for i in ins)][:len(counters)])
     todo[0] = {t: [x for x in v if x != "mcd"] for t, v in todo[0].items()}
+    conflicts = [{b: int(cycles[0]) for b, cycles in c.conflicts} for c in column_]
 
     @functools.cache
     def late(start: tuple[int, ...]) -> list[int]:
         """By how much each counter that ``clocks`` gets wrong comes later on the NPU."""
-        steps = [np.diff(h) - np.diff(np.array(t)[w]) for t, w, h in zip(clocks(n, todo, list(start)), where, logs, strict=True)]
+        steps = [np.diff(h) - np.diff(np.array(t)[w]) for t, w, h in zip(clocks(n, todo, conflicts, list(start)), where, logs, strict=True)]
         return [int(d) for x in steps for d in x[x != 0]]
 
+    def moved(start: tuple[int, ...], cores_: range, d: int) -> tuple[int, ...]:
+        return tuple(x + d * (j in cores_) for j, x in enumerate(start))
+
     best = tuple(LATER * k for k in range(len(n)))
+    parts = [x for k in range(1, len(n)) for x in (range(k, len(n)), range(k, k + 1))]  # (core k and all above it, core k alone)
     for reach in (40, 40, 300, 300, 1000):
-        for k in range(1, len(n)):  # (core k and all above it, core k alone)
-            for moved in (range(k, len(n)), range(k, k + 1)):
-                if late(best):  # (a core can start much later than usual: the first wait for it says how much)
-                    steps = {*range(-reach, reach + 1), *(a + b for a in late(best)[:4] for b in range(-8, 9))}
-                    best = min((tuple(x + d * (j in moved) for j, x in enumerate(best)) for d in steps), key=lambda s: (len(late(s)), abs(s[k] - best[k])))
+        for some in parts:
+            if late(best):  # (a core can start much later than usual: the first wait for it says how much, and in which core)
+                steps = {*range(-reach, reach + 1), *(x + b for a in late(best)[:4] for x in (a, -a) for b in range(-8, 9))}
+                best = min((moved(best, some, d) for d in steps), key=lambda s: (len(late(s)), sum(abs(x - y) for x, y in zip(s, best, strict=True))))
+        if late(best):  # (two moves at once, where one alone puts another core wrong)
+            best = min((moved(moved(best, x, a), y, -a) for a in {0, *late(best)[:4]} for x in parts for y in parts), key=lambda s: (len(late(s)), s))
     return list(best)
 
 
@@ -868,9 +1087,9 @@ def judge_column(job: tuple[tuple[int, int], list[Member], np.ndarray]) -> Verdi
     return waited, words, f"column of seed {seed}, {len(col)} cores started at {start}: {'; '.join(wrong)}" if wrong else ""
 
 
-def _columns(r: Report, n: int) -> None:
+def _columns(r: Report, n: int, loads: float = 0) -> None:
     seeds = [(r.seed, k) for k in range(n)]
-    cols = list(spread(column, seeds))
+    cols = list(spread(functools.partial(column, loads=loads), seeds))
     idle = isa.program([I("DONE"), 4])
     outs = []
     for first_ in range(0, n, 128):
@@ -895,20 +1114,26 @@ def cascade_programs(r: Report) -> None:
     _columns(r, r.pick(1024, 96))
 
 
-def loopback_case(seed: tuple[int, int]) -> tuple[bytes, list[int], int, np.ndarray]:
-    """A program of ``loopback_program`` and what the simulator stores (uint32)."""
-    code, counters, words = loopback_program(np.random.default_rng([1, *seed]))
-    c = Core(code, np.zeros((1, 1 << 16), np.uint8))
-    c.links = dict.fromkeys(("ms", "ss"), linked.Loopback())
-    assert not linked.run([c]), "waits for ever"
-    return code, counters, words, c.dm[0, :DATA].copy().view(np.uint32)
-
-
 @part
-def loopback_programs(r: Report) -> None:
-    """Random programs of one core that reads and writes its own loopback take the simulator's cycles and leave its data and registers."""
-    n = r.pick(4096, 512)
-    cases = list(spread(loopback_case, [(r.seed, k) for k in range(n)]))
+def cascade_programs_with_conflicts(r: Report) -> None:
+    """The same with loads that meet in the banks: a word goes out in the first cycle of a bank conflict that holds the core, and is taken in its last."""
+    _columns(r, r.pick(512, 64), loads=0.3)
+
+
+def loopback_case(seed: tuple[int, int], loads: float = 0) -> tuple[bytes, list[int], int, np.ndarray]:
+    """A program of ``loopback_program`` and what the simulator stores (uint32)."""
+    for again in range(20):  # (a conflict can give a .nb read the word that a blocking read counts on, and this one waits for ever: another program then)
+        code, counters, words = loopback_program(np.random.default_rng([1, *seed, *([again] if again else [])]), loads=loads)
+        c = Core(code, np.zeros((1, 1 << 16), np.uint8))
+        c.links = dict.fromkeys(("ms", "ss"), linked.Loopback())
+        if not linked.run([c], limit=1 << 13):
+            return code, counters, words, c.dm[0, :DATA].copy().view(np.uint32)
+        assert loads, "waits for ever"
+    raise AssertionError("every program waits for ever")
+
+
+def _loopbacks(r: Report, n: int, loads: float = 0) -> None:
+    cases = list(spread(functools.partial(loopback_case, loads=loads), [(r.seed, k) for k in range(n)]))
     size = max(len(c) for c, *_ in cases)
     drain = program([x for _ in range(90) for x in (read_nb("r5"), 3)])
     wrong, texts = 0, []
@@ -916,7 +1141,7 @@ def loopback_programs(r: Report) -> None:
         for first_ in range(0, n, 32):
             some = cases[first_:first_ + 32]
             rig.run([drain] * 32, None, out_len=64, cycles=1 << 10, setup=LOOPBACK)
-            o = rig.run([c.ljust(size, b"\0") for c, *_ in some], np.zeros((len(some), DATA), np.uint8), out_len=DATA, cycles=1 << 12,
+            o = rig.run([c.ljust(size, b"\0") for c, *_ in some], np.zeros((len(some), SOURCE + 128), np.uint8), out_len=DATA, cycles=1 << 12,
                         setup=LOOPBACK).view(np.uint32)
             for k, (_, counters, words, want) in enumerate(some):
                 h, s = o[k, :words].copy(), want[:words].copy()
@@ -929,3 +1154,16 @@ def loopback_programs(r: Report) -> None:
                     kind = " (a counter)" if j in counters else ""
                     texts.append(f"program {first_ + k}: word {j} of {words}{kind}: NPU {int(h[j]):#x}, expected {int(s[j]):#x}")
     r.count("programs: data, status and counters", n, wrong, texts)
+
+
+@part
+def loopback_programs(r: Report) -> None:
+    """Random programs of one core that reads and writes its own loopback take the simulator's cycles and leave its data and registers."""
+    _loopbacks(r, r.pick(4096, 512))
+
+
+@part
+def loopback_programs_with_conflicts(r: Report) -> None:
+    """The same with loads that meet in the banks: during a bank conflict a word goes out in the first cycle, and a ``.nb`` read looks for its word in the last."""
+    for loads in (0.15, 0.4, 0.7):
+        _loopbacks(r, r.pick(1024, 128), loads)

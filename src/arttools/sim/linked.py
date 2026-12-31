@@ -9,7 +9,8 @@
     core.links = {"ms": loop, "ss": loop}        # loop = Loopback(): the stream output comes back at the stream input
 
 A core that waits issues nothing and no result reaches a register, so all of ``pipeline.py``'s times count only the cycles in which it
-goes on; ``core.waited`` has the others. Accesses that are on their way to memory arrive as without the wait (``Core.meanwhile``). What a core waits for:
+goes on; ``core.waited`` has the others. The accesses that have left the core go on to the memory, one bundle's in each cycle; a bank conflict stops them and the
+core, during a wait too (``Core.access``, ``advance``; ``core/timing.md``). What a core waits for:
 
 - A receive (``scd``) takes its word in the cycle in which it reads ``crSCDEn`` and the index: 5 after its issue (``vmov``) or 2
   (the vec slot's forms). Without a word the core stops before it issues that cycle's bundle: 4 or 1 bundles behind the receive have
@@ -97,9 +98,8 @@ def _same(v: np.ndarray, what: str) -> bool:
     return bool(v.any())
 
 
-def serve(core: Core, now: int) -> bool:
-    """Gives and takes the words that are due in the core's pipeline as soon as the links allow; whether the core goes on in
-    cycle ``now``."""
+def serve(core: Core, now: int, *, takes: bool = True) -> bool:
+    """Gives and takes (or only gives) the words that are due before the core's next bundle, as soon as the links allow; whether all of them came and went."""
     if core.due is None:
         flights = {}
         for f, what, _ in core.agenda.get(core.time, []):
@@ -122,7 +122,7 @@ def serve(core: Core, now: int) -> bool:
             elif f.blocks:
                 blocked = True
                 continue
-        else:
+        elif takes:
             word = end.word(now)
             if blocked or (word is None and flights[0].blocks):
                 continue
@@ -133,11 +133,10 @@ def serve(core: Core, now: int) -> bool:
                 core.moves.append((core.time, link))
                 if isinstance(word, tuple):  # (a stream's: "ss")
                     core.head = word
+        else:
+            continue
         del core.due[link]
-    if core.due:
-        return False
-    core.due = None
-    return True
+    return not core.due
 
 
 def link_of(name: str) -> str | None:
@@ -151,29 +150,26 @@ def link_of(name: str) -> str | None:
     return "scd" if "_scd" in name or name in ("VMOV_2", "VMOV_3") else None
 
 
-def go(core: Core) -> int:
-    """One bundle of a core that does not wait; the cycles it took (more than 1: bank conflicts)."""
-    before = int(core.clock[0])
-    core.step()
-    assert (core.clock == core.clock[0]).all(), "the data sets part: bank conflicts"
-    return int(core.clock[0]) - before
+def advance(core: Core, now: int) -> None:
+    """Cycle ``now`` of a core: it issues a bundle or stands. A bank conflict of the accesses that are at the memory holds it: words go out in the conflict's
+    first cycle, but the core takes a word, and issues a bundle, only in the last one."""
+    if now > core.busy:
+        core.busy = now + core.access()
+    last = now == core.busy
+    if serve(core, now, takes=last) and last:
+        core.due = None
+        core.step(arrived=True)
 
 
 def run(cores: list[Core], start: list[int] | None = None, limit: int = 1 << 16) -> list[int]:
     """Runs all of them to the end of their ``done``; -> cores that wait for ever."""
-    at = list(start or [0] * len(cores))
+    at = start or [0] * len(cores)
     now = min(at)
     over = lambda c: c.halt is not None and c.time > c.halt
     while (live := [k for k, c in enumerate(cores) if not over(c)]) and now < limit:
         for k in live:
             if at[k] <= now:
-                c = cores[k]
-                if serve(c, now):
-                    at[k] = now + go(c)
-                    c.stood = 0
-                else:
-                    c.waited += 1 - c.meanwhile()  # (a cycle that a bank conflict takes is part of the wait)
-                    at[k] = now + 1
+                advance(cores[k], now)
         now += 1
     for c in cores:
         if over(c):

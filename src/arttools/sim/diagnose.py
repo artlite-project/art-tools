@@ -240,14 +240,13 @@ def _run(core: Core, limit: int, until: int | None, waits: Callable[[], bool]) -
             look *= 2
         if tile.stuck or (until is not None and core.seq.pc == until and not core.seq.jumps):
             break
-        if linked.serve(core, now):
-            now += linked.go(core)
+        issued = core.issued
+        linked.advance(core, now)
+        now += 1
+        if core.issued > issued:
             moved = now
-        else:
-            core.waited += 1
-            now += 1
-            if now - moved > 10000:  # (longer than the port is ever busy)
-                return False
+        elif now - moved > 10000:  # (longer than the port is ever busy)
+            return False
     ended = over() or (until is not None and core.seq.pc == until)
     if ended:
         core.drain()
