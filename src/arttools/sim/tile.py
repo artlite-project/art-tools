@@ -19,10 +19,11 @@ Measured (the check ``tile_model`` compares whole scripts of accesses with the N
   (16-byte windows, five ahead), the port's access is ``ControlPort.WRITE`` / ``READ`` cycles after it takes a packet's last word. A write of less than
   a line (1 to 3 words) uses the bank twice, ``REWRITE`` cycles apart, and all of it is lost if either access meets a fetch.
 
-Not modelled: the data memory's arbiters for the port's and the neighbours' accesses; the order of the port's lock requests against the core's own
-lock instructions (``pipeline.py`` resolves those after the run); waits for a lock in the fetch cycles; the events other than 55, 57, 60, 66 and 72; a
-core's wake-up after ``done`` (``pipeline.py`` ends there; the NPU goes on one cycle after an enabling event); the 1 or 2 cycles more that
-an ``lda.tm`` or a load of a neighbour's memory sometimes takes on the NPU; the memtile and the shim beyond ``TileMap``. ``dma_accesses``, ``broadcast_latency`` and ``barrier_wake`` are the measured numbers of the DMA and of the
+Not modelled: the data memory's arbiters for the port's and the neighbours' accesses; the locks' registers of a core that has a lock unit (``Core.locks``:
+``linked.run`` refuses the two together); the order of the port's lock requests against the core's own lock instructions (``pipeline.py`` resolves those after
+the run); waits for a lock in the fetch cycles; the events other than 55, 57, 60, 66 and 72; a core's wake-up after ``done`` (``pipeline.py`` ends there; the
+NPU goes on one cycle after an enabling event); the 1 or 2 cycles more that an ``lda.tm`` or a load of a neighbour's memory sometimes takes on the NPU; the
+memtile and the shim beyond ``TileMap``. ``dma_accesses``, ``broadcast_latency`` and ``barrier_wake`` are the measured numbers of the DMA and of the
 broadcast network for other models to use."""
 
 from __future__ import annotations

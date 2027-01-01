@@ -102,6 +102,7 @@ class Machine:
     ports: Ports
     raw: np.ndarray
     used: np.ndarray | None
+    own: np.ndarray | None = None  # what the pointer register of a fill or pop holds, if the address unit got something else for it
     tile_lines: np.ndarray | None = None  # the address on the lines of the tile's registers, if it is not the instruction's own
 
     def __init__(self, s: np.ndarray, k0: int = 0, sp: np.ndarray | None = None):

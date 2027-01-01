@@ -394,11 +394,11 @@ def _line(reg: str, *, store: bool = False) -> I:
     return I("VST_dmx_sts_x_idx_imm", ptr="p6", imm=0, src=reg) if store else I("VLDA_dmx_lda_x_idx_imm", ptr="p6", imm=0, dst=reg)
 
 
-LATE = [n for n in isa.INS if n.startswith("VST_") and store_time(n) > STORE_AT]
+LATE = [n for n in isa.INS if n.startswith(("VST_", "ST_s", "ST_2D_s", "ST_3D_s")) and store_time(n) > STORE_AT]
 
 
 def _late(job: tuple[str, int, int]) -> list:
-    """A late store, and an st.tm or a vmov to mcd that leaves the st slot in the cycle in which the store writes."""
+    """A late store, and an st.tm or a vmov to mcd that leaves the st slot in the cycle in which the store writes. Half of the st.tm have an lda.tm in their bundle."""
     name, choices, seed = job
     rng, jobs = np.random.default_rng([seed, *name.encode()]), []
     apart = store_time(name) - STORE_AT
@@ -406,23 +406,28 @@ def _late(job: tuple[str, int, int]) -> list:
         c = plain(name, "p3", rng)
         s = memory_state([c], rng)
         aim(s, c, 256, rng)
+        named = BANK - 0x100 * (k % 6 == 0)  # (the OR of this and of the lda.tm's address is BANK again)
         put(s, "p7", np.full(len(s), TM + BANK, np.uint32))
+        put(s, "p5", np.full(len(s), TM + named, np.uint32))
         put(s, "crMCDEn", np.zeros(len(s), np.uint32))
-        other = [I("ST_TM_idx_imm", src="r21", ptr="p7", imm=4), I("VMOV_st_mv_mcd_x", src=f"x{int(rng.integers(10))}"), I("VMOV_st_mv_mcd_bm", src=f"bm{'lh'[k & 1]}{'lh'[k >> 1 & 1]}{int(rng.integers(5))}")][k % 3]
+        other = [I("ST_TM_idx_imm", src="r21", ptr="p5", imm=4), I("VMOV_st_mv_mcd_x", src=f"x{int(rng.integers(10))}"), I("VMOV_st_mv_mcd_bm", src=f"bm{'lh'[k & 1]}{'lh'[k >> 1 & 1]}{int(rng.integers(5))}")][k % 3]
         d = apart if k < choices - 3 else apart + (-1, 1, 2)[k % 3]  # (the last three: beside that distance)
-        if {"p7", "r21"} & {str(v) for v in c.ops.values()} or any(leaves_of("x10") & leaves_of(v) for v in c.ops.values() if isinstance(v, str)):
+        beside = [I("LDA_TM_idx_imm", dst="r22", ptr="p7", imm=int(rng.integers(4)) * 4), other] if named != BANK else other
+        if {"p5", "p7", "r21", "r22"} & {str(v) for v in c.ops.values()} or any(leaves_of("x10") & leaves_of(v) for v in c.ops.values() if isinstance(v, str)):
             continue
-        body = [c.ins, *[d - 1] * (d > 1), other] if d else [c.ins, other]
-        put(s, "p6", np.full(len(s), DM + (BANK & 0xFFC0), np.uint32))  # the line of data memory that an st.tm of the counters names; it is another test's
+        body = [c.ins, *[d - 1] * (d > 1), beside]
+        put(s, "p6", np.full(len(s), DM + (named & 0xFFC0), np.uint32))  # the line of data memory that an st.tm of the counters names; it is another test's
         body = [_line("x10"), 9, _line("x8", store=True), 9, *body, 9, _line("x11"), 9, _line("x10", store=True), I("VMOV_alu_mv_mv_x", dst="x10", src="x8"), 3]
-        jobs.append(Job([*_counters([])[:5], *body, 12, I("LDA_TM_idx_imm", dst="r20", ptr="p7", imm=4), 8], s, "st.tm" if k % 3 == 0 else "vmov mcd"))
+        jobs.append(Job([*_counters([])[:5], *body, 12, I("LDA_TM_idx_imm", dst="r20", ptr="p7", imm=4), 8], s, "lda.tm | st.tm" if named != BANK else "st.tm" if k % 3 == 0 else "vmov mcd"))
     return _run_jobs(jobs)
 
 
 @part
 def late_stores(r: Report) -> None:
-    """A vst.srs, a push or a flush writes the memory 1 to 3 cycles later than an st. If the st slot has an st.tm in that cycle, the store's data goes to the address of the
-    st.tm in data memory; if it has a vmov to mcd, the vmov's data goes to the store's address. The st.tm and the vmov, issued last, are done as alone."""
-    for result in spread(_late, [(n, r.pick(27, 6), r.seed) for n in LATE]):
+    """A vst.srs, a push or a flush writes the memory 1 to 3 cycles later than an st, an st.s8 or st.s16 6 cycles later. If an st.tm leaves the st slot in that cycle, the
+    store writes at the address of the st.tm in data memory: a vector store its data, a byte or halfword store the word of the st.tm, which comes the way of an st's.
+    A vmov to mcd there gives a vector store its data, but not a byte or halfword store, whose word comes another way. The st.tm and the vmov, issued last, are done as
+    alone. An lda.tm in the bundle of the st.tm changes the register's address, but not the one that the store gets."""
+    for name, result in zip(LATE, spread(_late, [(n, r.pick(27, 9), r.seed) for n in LATE]), strict=True):
         for label, n, bad, differences in result:
-            r.count(label, n, bad, differences)
+            r.count(f"{label}, {'vector' if name.startswith('V') else 'byte and halfword'} stores", n, bad, differences)

@@ -2,7 +2,8 @@
 ``core/undocumented.md``). They are not cleared by a core reset.
 
 mv: the read bus of the mv slot's first vector source, 512 bits. ``drive`` gives what an instruction puts on it: the low and the high
-half, each new or left as it was. ``vmov.bus`` (codes 40 to 62 in part of vmov's source field) reads it.
+half, each new or left as it was. It is what the instruction got, not what its register holds: the OR of two registers, if a conflict on the FIFO registers' port
+gave it that. ``vmov.bus`` (codes 40 to 62 in part of vmov's source field) reads it.
 
 conv: the last result of the block-float converter of the st slot, 64 mantissas and 8 exponents: ``vconv.bfp16*`` and
 ``vst.push.*.conv``. ``vconv.bfp16ebs16.last`` (codes 12 to 15 of vconv.bfp16ebs16.ebs8's source field) writes it once more."""
@@ -41,9 +42,10 @@ def drive(m: Machine, i: Ins) -> tuple[np.ndarray | None, np.ndarray | None]:
         v = np.tile(v, (1, 32 // k))
         return v, v
     src = next((getattr(i, o["name"]) for o in d["operands"] if o["dir"] == "in" and o["name"] in ("s1", "src")), None)
-    if not isinstance(src, str) or (src not in isa.REGS and src not in isa.ASM2REG):
+    if not isinstance(src, str) or src in ("sp", "CORE_ID") or (src not in isa.REGS and src not in isa.ASM2REG):
         return None, None
-    v = m.get(re.sub(r"^(ex|qx|qex)(\d+)$", r"x\2", isa.REGS[src]["asm"] if src in isa.REGS else src))
+    first = re.sub(r"^(ex|qx|qex)(\d+)$", r"x\2", name := isa.REGS[src]["asm"] if src in isa.REGS else src)
+    v = m.get(src if first == name else first)  # (src: with what its port gave)
     if v.ndim != 2 or v.shape[1] < 32:  # (a scalar)
         return None, None
     if v.shape[1] == 32:

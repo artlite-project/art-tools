@@ -1,4 +1,4 @@
-"""Cores that wait for their streams and cascades, cycle by cycle: ``pipeline.Core`` with ends of links.
+"""Cores that wait for their streams, cascades and locks, cycle by cycle: ``pipeline.Core`` with ends of links and a lock unit.
 
     from arttools.sim.linked import Cascade, Loopback, run
     link = Cascade()
@@ -7,10 +7,19 @@
     lower.links = {"scd": link}                  # its receives take from it
     run([upper, lower], start=[0, 7])            # the cycle in which each core issues its first bundle
     core.links = {"ms": loop, "ss": loop}        # loop = Loopback(): the stream output comes back at the stream input
+    core.locks = LockUnit(Locks(values))         # its lock instructions wait (``locks.py``); cores that share locks: units of one ``Locks``, each with its own ``view``
 
 A core that waits issues nothing and no result reaches a register, so all of ``pipeline.py``'s times count only the cycles in which it
-goes on; ``core.waited`` has the others. The accesses that have left the core go on to the memory, one bundle's in each cycle; a bank conflict stops them and the
-core, during a wait too (``Core.access``, ``advance``; ``core/timing.md``). What a core waits for:
+goes on; ``core.waited`` has the others, and the cycle counter counts both. Whatever a core waits for, it is held in one way (``advance``; ``core/timing.md``):
+
+- the accesses that have left the core go on to the memory, one bundle's in each cycle; only a bank conflict stops them, during a wait too (``Core.access``);
+- a word that is to go out goes in the first of the cycles that the core stands, if there is room; a word that is to come in is taken in the last one;
+- waits that overlap cost the core the cycles of the longest.
+
+What a core waits for, besides its memory banks:
+
+- The fourth bundle after a lock instruction (``locks.LOOKS``) waits until a lock of the same module has granted a request. All data sets of a core share its unit, so
+  they must ask for the same locks.
 
 - A receive (``scd``) takes its word in the cycle in which it reads ``crSCDEn`` and the index: 5 after its issue (``vmov``) or 2
   (the vec slot's forms). Without a word the core stops before it issues that cycle's bundle: 4 or 1 bundles behind the receive have
@@ -20,8 +29,8 @@ core, during a wait too (``Core.access``, ``advance``; ``core/timing.md``). What
 - A stream read takes its word 6 cycles after its issue; ``.nb`` reads get the last word again if there is none.
 - A blocking stream write and a send (``mcd``, ``crMCDEn`` = 1) put their word into the link one cycle after their issue. Without room
   the core stops before the next bundle; the counter that the write's own bundle reads does not show the wait.
-- When a word is to go out and another to come in before the same bundle, the one that goes out does not wait for the other, but
-  while it has no room nothing is taken either.
+- When several words are due before the same bundle, each that goes out goes as soon as it has room. Those that come in are taken together, when all are there and
+  nothing waits for room any more: until then they keep their places in their links.
 
 A cascade link holds two words. A word can be taken ``Cascade.READY`` cycles after it was put in; its place is free for the next one
 ``Cascade.FREED`` cycles after it was taken."""
@@ -34,8 +43,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ..isa.state import get
+from .locks import LOOKS
 
 if TYPE_CHECKING:
+    from .locks import LockUnit
     from .pipeline import Core
 
 
@@ -99,7 +110,8 @@ def _same(v: np.ndarray, what: str) -> bool:
 
 
 def serve(core: Core, now: int, *, takes: bool = True) -> bool:
-    """Gives and takes (or only gives) the words that are due before the core's next bundle, as soon as the links allow; whether all of them came and went."""
+    """Gives the words that are due before the core's next bundle, each as soon as its link has room, and takes those that are to come in, all in the one cycle in which
+    nothing else holds the core (``takes``: whatever is not a link lets it go on). -> whether all of them came and went."""
     if core.due is None:
         flights = {}
         for f, what, _ in core.agenda.get(core.time, []):
@@ -109,34 +121,27 @@ def serve(core: Core, now: int, *, takes: bool = True) -> bool:
             first, second = sorted(x, key=lambda f: f.t)
             first.unit = second
         core.due = {link: x for link, x in flights.items() if link in ("ss", "ms") or _same(get(x[0].s, "crMCDEn") == 1 if link == "mcd" else max(x, key=lambda f: f.t).wants(), link)}
-    blocked = False
-    for link in sorted(core.due, key=("ms", "mcd", "ss", "scd").index):
-        flights, end = core.due[link], core.links[link]
-        if link in ("ms", "mcd"):
-            f, = flights
-            f.room, f.res = end.room(now), None
-            if f.room:
-                for w in f.sent():
-                    end.send(now, w)
-                    core.moves.append((core.time, link))
-            elif f.blocks:
-                blocked = True
-                continue
-        elif takes:
-            word = end.word(now)
-            if blocked or (word is None and flights[0].blocks):
-                continue
-            for f in flights:
-                f.given, f.head, f.res = (word is not None, word), core.head, None
-            if word is not None:
-                end.take(now)
+    for link in [x for x in ("ms", "mcd") if x in core.due]:
+        f, = core.due[link]
+        f.room, f.res = core.links[link].room(now), None
+        if f.room:
+            for w in f.sent():
+                core.links[link].send(now, w)
                 core.moves.append((core.time, link))
-                if isinstance(word, tuple):  # (a stream's: "ss")
-                    core.head = word
-        else:
-            continue
-        del core.due[link]
-    return not core.due
+        if f.room or not f.blocks:
+            del core.due[link]
+    words = {x: core.links[x].word(now) for x in ("ss", "scd") if x in core.due}
+    if not takes or len(words) < len(core.due) or any(w is None and core.due[x][0].blocks for x, w in words.items()):
+        return not core.due
+    for link, word in words.items():  # (all of them at once: the core goes on)
+        for f in core.due.pop(link):
+            f.given, f.head, f.res = (word is not None, word), core.head, None
+        if word is not None:
+            core.links[link].take(now)
+            core.moves.append((core.time, link))
+            if isinstance(word, tuple):  # (a stream's: "ss")
+                core.head = word
+    return True
 
 
 def link_of(name: str) -> str | None:
@@ -150,15 +155,34 @@ def link_of(name: str) -> str | None:
     return "scd" if "_scd" in name or name in ("VMOV_2", "VMOV_3") else None
 
 
+def _asked(core: Core, t: int) -> tuple[bool, int, int] | None:
+    """The lock instruction of bundle ``t``."""
+    q = core.requests[0].get(t)
+    assert all(r.get(t) == q for r in core.requests), "the data sets part: a lock instruction"
+    return q
+
+
 def advance(core: Core, now: int) -> None:
-    """Cycle ``now`` of a core: it issues a bundle or stands. A bank conflict of the accesses that are at the memory holds it: words go out in the conflict's
-    first cycle, but the core takes a word, and issues a bundle, only in the last one."""
+    """Cycle ``now`` of a core: it issues a bundle or stands. A bank conflict of the accesses that are at the memory holds it, or a lock that has not been granted: words
+    go out in the first cycle of either, but the core takes a word, and issues a bundle, only in the last one."""
+    unit = core.locks
     if now > core.busy:
         core.busy = now + core.access()
-    last = now == core.busy
+    last = now == core.busy and not (unit is not None and (q := _asked(core, core.time - LOOKS)) is not None and unit.waits(q[1]))
     if serve(core, now, takes=last) and last:
-        core.due = None
+        core.due, t = None, core.time
         core.step(arrived=True)
+        if unit is not None and (q := _asked(core, t)) is not None:
+            unit.request(now, *q)
+
+
+def settle(units: list[LockUnit], now: int) -> None:
+    """The end of cycle ``now`` at the locks that the cores' units ask."""
+    for u in units:
+        u.send(now)
+    for locks in {id(u.locks): u.locks for u in units}.values():
+        for sender, _, granted in locks.serve():
+            sender.answer(now, granted)
 
 
 def run(cores: list[Core], start: list[int] | None = None, limit: int = 1 << 16) -> list[int]:
@@ -166,10 +190,15 @@ def run(cores: list[Core], start: list[int] | None = None, limit: int = 1 << 16)
     at = start or [0] * len(cores)
     now = min(at)
     over = lambda c: c.halt is not None and c.time > c.halt
+    units = [c.locks for c in cores if c.locks is not None]
+    assert all(c.model is None or c.locks is None for c in cores), "a tile's lock registers do not reach the locks of a lock unit"
     while (live := [k for k, c in enumerate(cores) if not over(c)]) and now < limit:
+        for u in units:  # (also those of cores that are done: what they asked stays asked)
+            u.begin(now)
         for k in live:
             if at[k] <= now:
                 advance(cores[k], now)
+        settle(units, now)
         now += 1
     for c in cores:
         if over(c):

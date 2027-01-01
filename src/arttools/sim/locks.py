@@ -6,6 +6,8 @@
     conflicts[b]                                  # the stall cycles that the accesses of bundle b need (``arbiter.py``)
     run_together([Issuer(bundles, requests, conflicts, LockUnit(locks, view), start), ...], locks)       # several cores that share locks
 
+``Issuer`` needs no program, only its lock instructions and conflicts. ``linked.py`` runs whole programs with the same ``LockUnit``, with streams and cascades too.
+
 A core has a sender for each of the four lock modules that it reaches (ids 0..15 south, 16..31 west, 32..47 north, 48..63 own); they know nothing of each
 other. In a sender a request is a lock; the kind (acquire or release) and the change stand in one register that all its requests share, so the newest
 instruction decides them for every request that has no answer yet, also for one that is on its way.
@@ -138,7 +140,9 @@ class Sender:
             return
         for k in [k for k, at in self.ready.items() if at <= now and k not in self.out]:
             self.out.add(k)
-            self.locks.asked.setdefault(k, {})[self.names[k]] = self
+            there = self.locks.asked.setdefault(k, {})
+            assert there.get(self.names[k], self) is self, f"two cores are {self.names[k]!r} to lock {k}: each needs a view of its own"
+            there[self.names[k]] = self
 
     def answer(self, now: int, granted: bool) -> None:
         self.answers.append(granted)

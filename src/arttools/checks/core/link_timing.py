@@ -16,10 +16,11 @@ import numpy as np
 
 from ... import isa
 from ...isa import I
-from ...isa.state import DM
+from ...isa.state import DM, PER_CORE
 from ...npu.links import CASCADE, LOOPBACK
 from ...npu.rig import CORE_LOCK, TIMER_LOW, Rig
 from ...sim import linked
+from ...sim.locks import Locks, LockUnit
 from ...sim.pipeline import STORE_AT, Core, store_time
 from ..accesses import BUS, TM
 from ..code import COUNTER, END, STORE, movx
@@ -32,6 +33,7 @@ from .streams import (
     HEAD,
     IDLE,
     LANES,
+    WRITES,
     at,
     cores,
     inc,
@@ -93,6 +95,21 @@ def stream_results(r: Report) -> None:
     out = cores([program([*HEAD, movx("r7", 0), mv("srMS0", "r7"), 8, write_nb("r1"), *at(k, mv("r6", "srMS0")), 10, store("r6"), write_last("r2"), 100,
                           read_nb("r5"), read_nb("r5"), 8]) for k in ks], LOOPBACK)
     r.equal("mov.nb ms: srMS0 from distance", first(ks, [v == 1 for v in out[:, 0]]), cycle("MOV_nb_st_mMStream_tlast_imm", "def srMS0", src="r1"))
+
+
+@part
+def moves_into_the_status(r: Report) -> None:
+    """A mov into srMS0 or srSS0 that lands in the cycle of the stream instruction's own status stays, as it does in the registers of the sticky flags: from one
+    bundle before the distance at which the status can be read."""
+    ds, values = range(10), range(4)
+    for reg, ins, before in (("srMS0", write_nb("r1"), []), ("srSS0", read_nb("r4"), [write_last("r1"), 20])):
+        name, bits, own = ins.name, 1 if reg == "srMS0" else 3, 1 if reg == "srMS0" else 3
+        from_ = cycle(name, f"def {reg}", **{k: str(v) for k, v in ins.ops.items()}) - 1
+        programs = [program([*HEAD, movx("r7", v), 8, *before, *([ins, *at(d, mv(reg, "r7"))] if d else [[ins, mv(reg, "r7")]]), 14, mv("r5", reg), 2, store("r5"), 8])
+                    for d in ds for v in values]
+        out = np.concatenate([cores(programs[a:a + 32], LOOPBACK, out_len=64) for a in range(0, len(programs), 32)])
+        r.arrays(f"{reg} after a mov at distance 0..9", out[:, 0], np.array([v & bits if d >= from_ else own for d in ds for v in values], np.uint32),
+                 lambda k: f"distance {k // 4}, the value {k % 4}")
 
 
 @part
@@ -271,6 +288,28 @@ def word_out_and_word_in(r: Report) -> None:
     out = cores(programs, CASCADE, out_len=64)
     r.equal("with its own cascade full, the words that a core takes, by the distance of its send behind its receive",
             [int((out[4 * d + 3, :8] != 0).sum()) - 2 for d in ds], [0] * 5 + [1] * 3)
+
+
+@part
+def two_words_in(r: Report) -> None:
+    """When a stream word and a cascade word are to come in before the same bundle, neither is taken before both are there: the cascade word keeps its place in the link
+    while the core waits for the stream, and a .nb read beside a cascade wait looks for its word at the end of the wait."""
+    ds = [-2, -1, 1, 2, 3]  # (the read takes its word 6 bundles behind its issue, the receive 5: they meet where the receive is 1 bundle behind the read)
+    sends = [x for i in range(4) for x in (send(), 10, movx("r2", i + 1), 1, store("r2"), 10)]
+    programs = []
+    for d in ds:
+        low = program([*ENABLE, 2000, *placed(read("r9"), receive(), d), 20])
+        programs += [low, program([*HEAD, movx("r3", 0), *[store("r3")] * 4, *HEAD, *ENABLE, *sends])]
+    out = cores([*programs, *[IDLE] * (32 - len(programs))], [*CASCADE, *LOOPBACK], out_len=64)
+    r.equal("the cascade words that leave the link while the core waits for ever for a stream word, by the distance of the receive behind the read",
+            [int((out[2 * k + 1, :4] != 0).sum()) - linked.Cascade.WORDS for k in range(len(ds))], [int(d < 1) for d in ds])
+    ks = range(-5, 0)
+    programs = []
+    for k in ks:
+        programs += [program([*ENABLE, *HEAD, movx("r9", 0x77), 8, write_last("r1"), 30, read("r8"), 20, write_last("r2"), *placed(read_nb("r9"), receive(), -k), 20, store("r9"), 8]),
+                     program([*ENABLE, 2000, send(), 20])]
+    out = cores([*programs, *[IDLE] * (32 - len(programs))], [*CASCADE, *LOOPBACK], out_len=64)
+    r.equal("a word that comes in a receive's wait is there for a .nb read at distance", first(ks, [int(out[2 * n, 0]) == 0x200 for n in range(len(ks))]), -1)
 
 
 @part
@@ -508,6 +547,8 @@ WINDOW = 14  # so many bundles in a row store the cycle counter, in l0 .. l13
 STOP = WAITS["mov r, ss"].stop
 SAME_BANK = [I("VLDA_dmx_lda_x_idx_imm", dst="x8", ptr="p4", imm=0), I("VLDB_dmx_ldb_x_idx_imm", dst="x9", ptr="p5", imm=0), I(STORE, src="r30", ptr="p6", imm=0)]
 TO_ONE_BANK = [*[movx(p, DM + 0x4000) for p in ("p4", "p5", "p6")], movx("r30", 77), 16]  # what they need
+HELD, LESS, ONE, NEVER_THERE = 30, "r28", "r29", "r30"  # the locks' value at the start of a program; changes of -1 and 1, and the 77 of r30: one of -51
+CHANGES = [movx(LESS, -1), movx(ONE, 1), 1]
 Test = tuple[int, tuple[tuple[int, int], ...], tuple[tuple[int, I], ...]]  # how long the read waits, (distance, cycles) of the conflicts, (distance, instruction)
 
 
@@ -539,9 +580,9 @@ def conflicting(rng: np.random.Generator, n: int) -> list[Test]:
     return [t for t in tests if body(t) is not None]
 
 
-def on_both(r: Report, pieces: list[list], words: int) -> tuple[np.ndarray, np.ndarray]:
+def on_both(r: Report, pieces: list[list], words: int, *, locks: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """uint32 [pieces, words]: what the pieces, which store so many words each at p7, leave on the NPU and in the simulator; they run one after the other, as
-    many in a program as its memory holds."""
+    many in a program as its memory holds. locks: the value of the core's own locks 0 to 3 at the start of each program."""
     head = [movx("p7", DM), movx("p3", TM + TIMER_LOW), *TO_ONE_BANK]
     programs, held = [isa.program(head, pad=False)], [0]
     for piece in pieces:
@@ -553,39 +594,46 @@ def on_both(r: Report, pieces: list[list], words: int) -> tuple[np.ndarray, np.n
         held[-1] += 1
     programs = [x + isa.program(END) for x in programs]
     programs = [x.ljust(-(-len(x) // 16) * 16, b"\0") for x in programs]
-    simulated = list(spread(looped, programs))
+    simulated = list(spread(functools.partial(_on_core, locks=locks), list(enumerate(programs))))
     npu = []
     with Rig() as rig:
         for a in range(0, len(programs), 31):  # (none on the last core, whose timer the rig polls)
             some = programs[a:a + 31]
             npu += list(rig.run([*some, *[IDLE] * (32 - len(some))], None, out_len=4 * words * max(held), cycles=1 << 15,
-                                setup=[*LOOPBACK, (-1, BUS, 1)]).view(np.uint32)[:len(some)])
+                                setup=[*LOOPBACK, (-1, BUS, 1), *[(-1, lock_at(k), locks) for k in range(4) if locks is not None]]).view(np.uint32)[:len(some)])
     r.note(f"{len(pieces)} pieces in {len(programs)} programs")
     stored = lambda memories: np.concatenate([x[:n * words] for x, n in zip(memories, held, strict=True)]).reshape(-1, words)
     return stored(npu), stored(simulated)
 
 
-def looped(code: bytes) -> np.ndarray:
-    """The data memory (uint32) that a program with its own loopback leaves in the simulator."""
+def _on_core(numbered: tuple[int, bytes], locks: int | None) -> np.ndarray:
+    """``looped`` on the core on which ``on_both`` runs its program of this number."""
+    return looped(numbered[1], locks, numbered[0] % 31)
+
+
+def looped(code: bytes, locks: int | None = None, place: int = 0) -> np.ndarray:
+    """The data memory (uint32) that a program with its own loopback leaves in the simulator. locks: what the own locks hold at the start. place: the core's number, which
+    a stream header holds."""
     core = Core(code, np.zeros((1, 1 << 16), np.uint8))
+    core.place = np.array([PER_CORE * place])
     core.links = dict.fromkeys(("ms", "ss"), linked.Loopback())
+    if locks is not None:
+        core.locks = LockUnit(Locks([None] * 48 + [locks] * 16))
     assert not linked.run([core], limit=1 << 16), "waits for ever"
     return core.dm[0].copy().view(np.uint32)
 
 
-def issue_cycles(test: Test) -> int:
+def issue_cycles(test: Test, *, locks: int | None = None) -> int:
     """How many cycles the bundles of a test take in the simulator."""
     rows = body(test) or []
-    x = looped(isa.program([movx("p7", DM), *TO_ONE_BANK, count("l0"), *[x or 1 for x in rows], count("l1"), 8, I(STORE, src="r0", ptr="p7", imm=4),
-                            I(STORE, src="r2", ptr="p7", imm=4), *END]))
+    x = looped(isa.program([movx("p7", DM), *TO_ONE_BANK, *CHANGES, count("l0"), *[x or 1 for x in rows], count("l1"), 8, I(STORE, src="r0", ptr="p7", imm=4),
+                            I(STORE, src="r2", ptr="p7", imm=4), *END]), locks)
     return int(x[1]) - int(x[0]) - 1
 
 
-@part
-def conflicts_during_a_wait(r: Report) -> None:
-    """The accesses of the bundles in front of a wait reach their banks one bundle a cycle, also during the wait: a bank conflict that ends before the word comes
-    costs nothing, and one that goes on after it holds the core, and the accesses behind it, until its last cycle."""
-    tests = conflicting(r.rng("conflicts during a wait"), r.pick(1500, 150))
+def issued(r: Report, tests: list[Test], *, locks: int | None = None, before: list | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """[tests, bundles], of the NPU and of the simulator: in which cycle each bundle of a test is issued, in windows of bundles that read the cycle counter, a
+    piece each. before: bundles in front of each piece."""
     windows = [range(a, min(a + WINDOW, BODY)) for a in range(0, BODY - 1, WINDOW - 1)]
     pieces = []
     for test in tests:
@@ -593,9 +641,44 @@ def conflicts_during_a_wait(r: Report) -> None:
             rows = body(test) or []
             for n, t in enumerate(window):
                 rows[t].append(count(f"l{n}"))
-            pieces.append([*[x or 1 for x in rows], 14, *[I(STORE, src=f"r{2 * n}", ptr="p7", imm=4) for n in range(WINDOW)], 24])
-    npu, simulated = ((x - x[:, :1]).reshape(len(tests), -1) for x in on_both(r, pieces, WINDOW))
+            pieces.append([*(before or []), *[x or 1 for x in rows], 14, *[I(STORE, src=f"r{2 * n}", ptr="p7", imm=4) for n in range(WINDOW)], 24])
+    npu, simulated = ((x - x[:, :1]).reshape(len(tests), -1) for x in on_both(r, pieces, WINDOW, locks=locks))
+    return npu, simulated
+
+
+@part
+def conflicts_during_a_wait(r: Report) -> None:
+    """The accesses of the bundles in front of a wait reach their banks one bundle a cycle, also during the wait: a bank conflict that ends before the word comes
+    costs nothing, and one that goes on after it holds the core, and the accesses behind it, until its last cycle."""
+    tests = conflicting(r.rng("conflicts during a wait"), r.pick(1500, 150))
+    npu, simulated = issued(r, tests)
     r.arrays("in which cycle each bundle is issued", npu, simulated, lambda k: f"a wait of {tests[k][0]} cycles, conflicts (distance, cycles) {tests[k][1]}")
+
+
+def lock_instructions(rng: np.random.Generator) -> tuple[tuple[int, I], ...]:
+    """One or two groups, at least 4 bundles apart: a lock instruction that is served at once, or an ``acq`` of more than the lock holds and 1 to 3 bundles behind it
+    an instruction that gives both requests its own kind and change, so that the core waits until the refused one goes out again."""
+    out, d = [], int(rng.integers(-8, 4))
+    for _ in range(int(rng.integers(1, 3))):
+        if rng.random() < 0.6:
+            out.append((d, I("ACQ_mLockId_imm", id=48 + int(rng.integers(4)), s1=NEVER_THERE)))
+            d += int(rng.integers(1, 4))
+        name, change = ("ACQ_mLockId_imm", LESS) if rng.random() < 0.5 else ("REL_mLockId_imm", ONE)
+        out.append((d, I(name, id=48 + int(rng.integers(4)), s1=change)))
+        d += int(rng.integers(4, 10))
+    return tuple(out)
+
+
+@part
+def one_hold_for_all(r: Report) -> None:
+    """A lock that is not granted, a stream word that has not come and a bank conflict hold the core in the same way, and where they overlap the core stands only
+    once: the bundles are issued in the cycles that the simulator gives with one rule for all. The cycle counter counts all of them."""
+    rng = r.rng("one hold")
+    drawn = conflicting(rng, r.pick(3000, 300))[-r.pick(3000, 300):]
+    tests: list[Test] = [(w, c, lock_instructions(rng)) for w, c, _ in drawn]
+    npu, simulated = issued(r, tests, locks=HELD, before=CHANGES)
+    r.arrays("in which cycle each bundle is issued", npu, simulated, lambda k: f"a wait of {tests[k][0]} cycles, conflicts {tests[k][1]}, "
+             f"locks {[(d, isa.text(i)) for d, i in tests[k][2]]}")
 
 
 @part
@@ -612,6 +695,25 @@ def timer_during_a_wait(r: Report) -> None:
     npu, simulated = ((x[:, 1] - x[:, 0]).astype(np.int32) for x in on_both(r, pieces, 2))
     r.arrays("the timer minus the cycle counter of the same bundle", npu, simulated,
              lambda k: f"a wait of {tests[k][0]} cycles, conflicts {tests[k][1]}, the lda.tm at distance {tests[k][2][0][0]}")
+
+
+@part
+def byte_stores_and_stream_writes(r: Report) -> None:
+    """An ``st.s8`` or ``st.s16`` reads its register 6 cycles after its issue over the port that brings the st slot its ``r`` register: 6 bundles behind it, the word
+    of a stream write or the id of a header takes its place, and so does the second source of an ``add.nc``, for both."""
+    rng = r.rng("the read port of r")
+    pieces, what = [], []
+    for name, d, size, add, _ in itertools.product(WRITES, (5, 6, 7), (8, 16), (False, True), range(r.pick(6, 1))):
+        ops = {"id" if "id" in {o["name"] for o in isa.INS[name]["operands"]} else "src": "r2", "addr": "m1", "nw": int(rng.integers(4)), "op": int(rng.integers(4)),
+               "pcktType": int(rng.integers(8)), "dst": "r28"}
+        sent = [I(name, **{o["name"]: ops[o["name"]] for o in isa.INS[name]["operands"]})]
+        row = laid((0, I(f"ST_s{size}_idx_imm", src="r1", ptr="p6", imm=0)), *[(d, x) for x in (*sent, *[I("ADD_NC_mv_add_rr", dst="r9", s0="r3", s1="r4")] * add)])
+        values = [movx(x, int(v)) for x, v in zip(("r1", "r2", "r3", "r4", "m1"), rng.integers(1, 1024, 5), strict=True)]
+        pieces.append([*values, movx("r9", 0), movx("r28", int(rng.integers(2))), 8, *row, 12, write_last("r0"), 24, *[x for k in (10, 11, 12) for x in (read_nb(f"r{k}"), 10)],
+                       I("LDA_dms_lda_idx_imm", dst="r13", ptr="p6", imm=0), 8, *[I(STORE, src=f"r{k}", ptr="p7", imm=4) for k in (9, 10, 11, 12, 13)], 10])
+        what.append(f"st.s{size}, {isa.INS[name]['asm']} {d} bundles behind it{', with an add.nc' * add}")
+    npu, simulated = on_both(r, pieces, 5)
+    r.arrays("the sum, three reads of the stream, the word in memory", npu, simulated, what.__getitem__)
 
 
 @part

@@ -10,11 +10,12 @@ from collections.abc import Callable
 import numpy as np
 
 from ... import isa
-from ...isa.state import BLOCK, OFF, PER_CORE, blank, get, randomize
+from ...isa.state import BLOCK, OFF, PER_CORE, blank, get, put, randomize, window
 from ...sim.pipeline import Role, roles
 from ...sim.write_ports import port
 from ..cases import RUNNABLE, Case
 from ..conflicts import fits
+from ..fuzz import fuzz
 from ..leaves import canonical, leaves_of
 from ..report import Report, part
 from ..sweep import Job, Result, judge, on_npu, sweep
@@ -425,3 +426,21 @@ def accumulator_port(r: Report) -> None:
 def fifo_data_bus(r: Report) -> None:
     """FIFO register loads and moves share one data bus: two that meet both write the later one's data, and a bank writes its last instruction's register."""
     _run(r, [("fifo", rule, d, r.pick(192, 24)) for rule in ("bus", "bank") for d in _distances("fifo", rule) if d])
+
+
+FIFO_PARTS = ("lfl0", "lfl1", "lfh0", "lfh1", "lfe", "sfl", "sfh")
+
+
+def _bus_jobs(item: tuple[str, str, int], rng: np.random.Generator) -> list[Job]:
+    stored, moved, _ = item
+    s = fuzz(blank(PER_CORE), rng)
+    put(s, "p3", window(np.arange(PER_CORE)).astype(np.uint32) + 256)
+    store, move = isa.I("VST_dmx_sts_fifohl_idx_imm", src=stored, ptr="p3", imm=0), isa.I("VMOV_alu_mv_mv_x", dst="x6", src=moved)
+    return [Job([[store, move], isa.I(f"VMOV_alu_mv_mv_bus{rng.integers(3)}", dst="x0"), 8], s, "vst of a FIFO register beside a vmov of one, then vmov.bus")]
+
+
+@part
+def vector_bus_after_a_conflict(r: Report) -> None:
+    """The vector bus of the mv slot keeps what it carried, not what the register holds: behind a vmov that got the OR of two FIFO registers, because a vst of another
+    one was in its bundle, a vmov.bus reads that OR."""
+    sweep(r, _bus_jobs, list(itertools.product(FIFO_PARTS, FIFO_PARTS, range(r.pick(12, 2)))), group=128)

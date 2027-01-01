@@ -54,8 +54,8 @@ def port(name: str, slot: str, role: str, reg: str, cycle: int, own: tuple[int, 
         return (0, "fifo") if slot != "ldb" or k == "lfe" else (1, "fifo B")
     if k[:-1].endswith("Sign"):
         return 0, k[:-1]
-    if k in ("srCarry", "srFifo_of"):
-        return int((slot == "alu") != (k == "srCarry") if k == "srCarry" else slot == "st"), own
+    if k.startswith("sr"):  # (a move names the register, an instruction that only reports its status there does not: the move wins. srCarry is an operand: it is the other way)
+        return int(role.startswith("def ") != (k == "srCarry")), own
     return 0, own
 
 

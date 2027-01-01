@@ -35,9 +35,9 @@ def _states(rng: np.random.Generator) -> np.ndarray:
             put(s, f"{c}{i}", (4 * rng.integers(-24, 24, PER_CORE) & 0xFFFFFFFF).astype(np.uint32))
         for c in ("dn", "dc"):
             put(s, f"{c}{i}", rng.integers(0, 3, PER_CORE).astype(np.uint32))
-    put(s, HERE, w + 256 + 64 * rng.integers(0, 4, PER_CORE))
-    for r in ("r24", "r25"):
-        put(s, r, rng.integers(0, 128, PER_CORE).astype(np.uint32))
+    put(s, HERE, w + 256 + 64 * rng.integers(0, 4, PER_CORE) + rng.integers(0, 64, PER_CORE) * (rng.random(PER_CORE) < 0.5))
+    for r in ("r24", "r25"):  # (0: a fill or pop starts a stream, at the place in the line that its own pointer names)
+        put(s, r, (rng.integers(0, 128, PER_CORE) * (rng.random(PER_CORE) < 0.6)).astype(np.uint32))
     put(s, "r26", (-rng.integers(0, 128, PER_CORE)).astype(np.int32).view(np.uint32))
     canonical(s)
     return s
@@ -60,7 +60,7 @@ def _jobs(name: str, rng: np.random.Generator) -> list[Job]:
 
 @part
 def one_address_unit(r: Report) -> None:
-    """``paddxm`` beside an access of the lda slot with a pointer: both use p | sp, and if the access steps its pointer, p and sp get one sum. Accesses through sp
-    and those of the slots ldb and st stay as they are alone."""
+    """``paddxm`` beside an access of the lda slot with a pointer: both use p | sp, and if the access steps its pointer, p and sp get one sum. The FIFO of a fill or
+    pop reads the pointer itself: a stream starts at p's place in the line of p | sp. Accesses through sp and those of the slots ldb and st stay as they are alone."""
     names = [n for slot in ("lda", "ldb", "st") for n in accesses(slot)]
     sweep(r, _jobs, names[r.seed % 4::4] if r.quick else names, group=8)

@@ -133,7 +133,7 @@ def _line(m: Machine, ptr: np.ndarray, reg: np.ndarray, size: int = 0) -> np.nda
 @op(*FILLS)
 def fifo_fill(m, i):
     ptr, reg = addressing.pointer(m, i.ptr), m.get(i.pos)
-    new, count = fifo.fill(m.get(i.fifo_reg), reg, ptr, _line(m, ptr, reg))
+    new, count = fifo.fill(m.get(i.fifo_reg), reg, ptr if m.own is None else m.own, _line(m, ptr, reg))
     m[i.fifo_reg] = new
     m[i.pos] = count
 
@@ -168,7 +168,7 @@ def _fifo_step(m: Machine, i: Ins, size: int) -> bool:
 def fifo_pop(m, i):
     width = int(i.name.split("_")[2])
     ptr, reg = addressing.pointer(m, i.ptr), m.get(i.pos)
-    data, new, count, under = fifo.pop(m.get(i.fifo_reg), reg, ptr, _line(m, ptr, reg, width // 8), width // 8)
+    data, new, count, under = fifo.pop(m.get(i.fifo_reg), reg, ptr if m.own is None else m.own, _line(m, ptr, reg, width // 8), width // 8)
     flush = _fifo_step(m, i, width // 8)
     _write_popped(m, i.dst, data, width)
     m[i.fifo_reg] = new

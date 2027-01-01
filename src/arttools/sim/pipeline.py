@@ -9,10 +9,10 @@ What it takes from where: bundles from ``isa.decode``, what an instruction compu
 reads and writes from ``instructions.json`` (llvm-aie's cycles where nothing was measured), the order of memory accesses
 from ``memory_order.py``, which of two accesses of one cycle goes first from ``arbiter.py``, the program counter from
 ``control_flow.py``. The core has no interlocks, so nothing here waits: a value read too early is the old one, as on the hardware.
-Stalls (bank conflicts, locks, streams) hold the core: they change the cycle count (``c.stalls`` and ``c.clock`` for the memory banks,
-``c.issue_times`` with the locks, per data set) and,
-where a load and a store of one cycle overlap, nothing else than what the arbiter's order says. A program that uses streams or cascades
-runs in ``linked.py``, alone or with its neighbours: a core that waits for them stops before a bundle.
+Stalls (bank conflicts, locks, streams, cascades) hold the core: they change the cycle count (``c.stalls`` and ``c.clock``, per data set) and, where a load and a
+store of one cycle overlap, nothing else than what the arbiter's order says. ``run`` waits for the memory banks only. A program that uses streams or cascades runs in
+``linked.py``, alone or with its neighbours, and so does one whose lock instructions have to count: a core that waits stops before a bundle. Where only the issue
+times with the locks are wanted, ``c.issue_times`` has them after ``run``.
 
 Timing model. An instruction issued at time t reads an operand of cycle u at time t + u - 1 and its result of cycle c is there
 for reads from time t + c on; from t + c - 1 for a reader on the same bypass network. Each instruction in flight keeps
@@ -21,10 +21,11 @@ when a result is due. Loads read memory in cycle 5 of the instruction (the issue
 arbiter decides; a store writes in cycle 5 (plain), 6 (push, flush), 7 (srs), 8 (push / flush with a conversion), 11 (8 and 16 bits: these rewrite the whole
 32-bit word that they read in cycle 5). A part-word store's address waits in a register that all of them share, from cycle 8 on (``Core.part``). It gets
 there through a stage that the late stores of the st slot (srs, push, flush) use in cycle 4: a part-word store that meets one there, 4 bundles in front of it,
-writes to the late store's address. The write shares the port of the st slot: the documentation, ``core/memory.md``.
+writes to the late store's address. One write leaves the core a cycle, with one address, one width and one data: what becomes of stores that are there together, or
+of a store and an ``st.tm`` (an ``st`` whose write goes to the tile) or a ``vmov mcd``, is in ``_memory`` and in the documentation, ``core/memory.md``.
 
-An access leaves the core with a bundle and is at its bank 4 cycles later: these cycles go on while the core waits for a link (``Core.access``), all other times
-stand still. A bank conflict stops both. ``lda.tm`` reads the timer in the cycle after the next bundle.
+An access leaves the core with a bundle and is at its bank 4 cycles later: these cycles go on while the core waits for a link or a lock (``Core.access``), all other
+times stand still. A bank conflict stops both. ``lda.tm`` reads the timer in the cycle after the next bundle.
 
 All data sets must take the same path (asserted at each jump).
 
@@ -43,7 +44,7 @@ import numpy as np
 from numpy.typing import DTypeLike
 
 from .. import isa
-from ..isa.state import BLOCK, OFF, get, pieces, put
+from ..isa.state import BLOCK, OFF, PER_CORE, get, pieces, put
 from . import integer_formats, tile_access
 from .arbiter import UNIT, Banks, bank, touched
 from .control_flow import ADDRESS, AGU_FILES, AGU_MOVES, AGU_STORES, CONDITIONAL, REGISTER_JUMPS, TAKEN_JUMPS, Sequencer, agu_bus, change_of, jump_taken
@@ -128,7 +129,7 @@ class View(Machine):
 
     def __init__(self, core: Core, s: np.ndarray, sp: np.ndarray):
         self.s, self.n, self.core = s, len(s), core
-        self.place = np.zeros(self.n, np.int64)
+        self.place = core.place
         self.base = np.full(self.n, DM, np.int64)
         self.sp = sp
         self.tile_stores: list[tuple[np.ndarray, np.ndarray]] = []
@@ -194,6 +195,7 @@ class Flight:
     """An instruction in the pipeline."""
 
     value: np.ndarray | None = None  # (what lda.tm got from core.model)
+    own: np.ndarray | None = None  # (the pointer of a fill or pop beside a paddxm)
 
     def __init__(self, core: Core, ins: isa.I, t: int):
         self.ins, self.t, self.core = Ins(ins), t, core
@@ -289,12 +291,11 @@ class Flight:
 
     def view(self) -> View:
         v = View(self.core, self.s.copy(), self.sp.copy())
-        v.frozen, v.late, v.cycles, v.registers, v.tile_lines = self.frozen, self.late, self.clock, self.registers, self.lines
+        v.frozen, v.late, v.cycles, v.registers, v.tile_lines, v.own = self.frozen, self.late, self.clock, self.registers, self.lines, self.own
         if self.core.model is not None:
             v.flight = self
         v.bus = {"mv": self.mv_bus, "conv": self.conv.result().bus["conv"] if self.conv else self.core.conv0}
         if self.link:
-            v.place = self.core.place
             p = v.ports = Ports(v.n)
             p.last, p.last_tlast = self.head
             p.room = np.full(v.n, self.room, np.int64)
@@ -331,6 +332,9 @@ class Flight:
 
     def read_instead(self, operand: str, value: np.ndarray) -> None:
         """The operand's port gave ``value`` (uint8 [n, bytes]), not the register's."""
+        if self.ins.ops[operand] == "sp":  # (it is not in the state's block)
+            self.sp, self.res = value.copy().view(np.uint32)[:, 0].astype(np.int64), None
+            return
         x = Operand(self.ins.ops[operand])
         x.role = operand
         setattr(self.ins, operand, x)
@@ -400,10 +404,11 @@ def _address_unit(stack: Flight, access: Flight) -> None:
     """``paddxm`` steps sp in the address unit of the lda slot. Beside an access of that slot with a pointer (or a ``padda``), one pointer is there for both: the
     OR of the two. An access that steps its pointer by a modifier has one step too: the OR of two immediates, or of an immediate and m; of two m registers the
     ``paddxm``'s, but the access's in a 3D form. The steps by dj inside of a dimension stay. Both registers then get the one sum; a pop adds its bytes to
-    its pointer before the OR. Any other access (an offset, a fill, a plain pop) only uses the pointer, and both registers get their own."""
+    its pointer before the OR, and a fill or pop that starts a stream takes its place in the line from its own pointer: the FIFO's logic reads the register, only
+    the address unit sees the OR. Any other access (an offset, a fill, a plain pop) only uses the pointer, and both registers get their own."""
     i, ops = access.ins, access.ins.ops
     ptr, sp = str(ops["ptr"]), stack.sp.copy()
-    own = get(access.s, ptr, np.uint32).astype(np.int64)
+    own = access.own = get(access.s, ptr, np.uint32).astype(np.int64)
     put(access.s, ptr, (own | sp).astype(np.uint32))
     if "ptr_out" not in ops or not ("mod" in ops or "imm" in ops):
         def alone(v: View) -> None:
@@ -471,15 +476,17 @@ class Core:
         self.units: dict[tuple[str, int], Flight] = {}  # (conversion unit, time of issue) -> the instruction that uses it cycles later
         self.watch: list[tuple[int, str, np.ndarray, int]] | None = None  # (time of issue, def, addresses, bytes) of every access
         self.links: dict[str, Cascade | Loopback | ControlPort] = {}  # the ends of its links: "ss", "ms", "scd", "mcd" (linked.py)
+        self.locks: LockUnit | None = None  # its lock unit, where linked.py runs it
         self.waited = np.zeros(self.n, np.int64)  # cycles it stood still for them
         self.stands = False  # whether the accesses of the next bundle's cycle are done and the bundle is not issued (``access``)
         self.busy = -1 << 60  # the last cycle that they need (linked.py)
         self.head: tuple[np.ndarray, np.ndarray] = np.zeros(self.n, np.uint32), np.zeros(self.n, np.uint32)  # the word last at the head of the stream input, its TLAST
-        self.place = np.zeros(self.n, np.int64)  # 16 * the core's number (``rig.CORES``): the headers hold the tile
+        self.place = np.zeros(self.n, np.int64)  # 16 * the core's number (``rig.CORES``): CORE_ID and the headers hold the tile
         self.fetched: tuple[int, list[isa.I]] | None = None
         self.due: dict[str, list[Flight]] | None = None  # what has to give or take a word before the next bundle
         self.moves: list[tuple[int, str]] = []  # (time, link) of every word that it took or gave
         if model is not None:
+            self.place[:] = PER_CORE * (4 * model.column + model.row - 2)
             model.attach(self)
 
     # --- registers -------------------------------------------------------------------------------------------------------
@@ -568,10 +575,6 @@ class Core:
                 self.outputs = {k: x for k, x in self.outputs.items() if k > t - 8} | {t: f}
             if "cntr" in i.name or (f.tile and f.ins.name.startswith("LDA")):
                 self.counters.append(f)
-            if f.slot == "mv":
-                new = drive(View(self, f.s, f.sp), f.ins)
-                if any(x is not None for x in new):
-                    self.mv_bus = np.concatenate([self.mv_bus[:, 32 * k:32 * k + 32] if x is None else x for k, x in enumerate(new)], 1)
             for at, evs in f.events.items():
                 if at == t:
                     later += [f for w, _ in evs if w == "sequence"]
@@ -582,6 +585,10 @@ class Core:
         if stack and access:
             _address_unit(stack, access)
         self._shared_reads(ins, flights, [(f, r) for f, what, r in due if what == "read" and r is not None])
+        for f in (f for f in flights if f.slot == "mv"):  # (the bus keeps what it carried: the OR of two registers, if the port gave that)
+            new = drive(f.view(), f.ins)
+            if any(x is not None for x in new):
+                self.mv_bus = np.concatenate([self.mv_bus[:, 32 * k:32 * k + 32] if x is None else x for k, x in enumerate(new)], 1)
         tile = [f for f in flights if f.tile]
         if len(tile) == 2:
             lines = [tile_access.address(View(self, f.s, f.sp), f.ins) for f in tile]
@@ -649,7 +656,7 @@ class Core:
     def _shared_reads(self, ins: list[isa.I], flights: list[Flight], late: list[tuple[Flight, Role]]) -> None:
         """Readers that meet on one read port (``data_path.py``). late: what earlier instructions read in this cycle."""
         bus = agu_bus(ins)
-        if len(bus) > 1 or (bus and len(flights) > 1):
+        if bus:  # (a jump drives it too, and is no flight)
             v = functools.reduce(np.bitwise_or, [self.sp.astype(np.uint32) if r == "sp" else self._reg(r) for r in bus]).view(np.uint8).reshape(self.n, 4)
             for f in flights:
                 if (f.ins.name in AGU_MOVES or f.ins.name.startswith(AGU_STORES)) and str(f.ins.ops["src"]).rstrip("0123456789") in AGU_FILES and (
@@ -657,12 +664,14 @@ class Core:
                     f.read_instead("src", v)
         now = {f.slot: f for f in flights}
         self._fifo_reads(now, late)
-        second = {s: str(now[s].ins.ops[k]) for s, k in (("mv", "s1"), ("st", "src"))
-                if s in now and (now[s].ins.name == "ADD_NC_mv_add_rr" if s == "mv" else re.fullmatch(r"r\d+", str(now[s].ins.ops.get(k, ""))))}
+        out = next((k for k in ("src", "id") if "st" in now and re.fullmatch(r"r\d+", str(now["st"].ins.ops.get(k, "")))), None)  # (id: a stream header's)
+        second = {"st": str(now["st"].ins.ops[out])} if out else {}
+        if "mv" in now and now["mv"].ins.name == "ADD_NC_mv_add_rr":
+            second["mv"] = str(now["mv"].ins.ops["s1"])
         if second:  # (the r file's port: add.nc's second source, else the st slot's)
             r = second.get("mv") or second["st"]
-            if len(second) == 2:
-                now["st"].read_instead("src", self._bytes(r))
+            if len(second) == 2 and out:
+                now["st"].read_instead(out, self._bytes(r))
             for f, x in late:
                 if f.partial and x.name == "src":
                     f.read_instead("src", self._bytes(r))
@@ -786,8 +795,10 @@ class Core:
         part = next((f for f, what, _ in due if what == "store" and f.partial), None)
         full = sorted((f for f, what, _ in due if what == "store" and f is not part), key=lambda f: f.t)
         if self.watch is not None:
-            self.watch += [(f.t, f.ins.name, a, data.shape[1]) for f in full for a, data, _ in f.result().stores]
-        meets = self.outputs.get(full[-1].t + store_time(full[-1].ins.name) - STORE_AT) if full else None  # (what has the st slot's way out in this cycle)
+            self.watch += [(f.t, f.ins.name, a, data.shape[1]) for f in full[:-1] for a, data, _ in f.result().stores]
+        last = full[-1] if full else part
+        meets = self.outputs.get(last.t + store_time(last.ins.name) - STORE_AT) if last else None  # (what has the st slot's way out in this cycle)
+        lines = meets is not None and meets.tile and tile_access.address(View(self, meets.s, meets.sp), meets.ins)  # (an st.tm's address and word are on the same lines)
         if full:  # (of two stores of the st slot in one cycle the one issued later is done)
             f = full[-1]
             a, data, mask = f.result().stores[0]
@@ -797,21 +808,23 @@ class Core:
                     a, data, mask = f.result().raw & -32, data[:, :32], None
                 elif mask is None:  # (the byte enables of the last that has some, counted from the start of each)
                     mask = next((on for _, _, on in lost[::-1] if on is not None), None)
-            if meets is not None and meets.tile:  # (the store's data goes to the address of the st.tm, as an address of data memory)
-                a = tile_access.address(View(self, meets.s, meets.sp), meets.ins) & -data.shape[1]
-            elif meets is not None:  # (a vmov mcd: its data goes to the store's address)
+            if lines is not False:
+                a = lines & -data.shape[1]
+            elif meets is not None:  # (a vmov mcd: its data is where a vector store's is)
                 data = get(meets.s, str(meets.ins.ops["src"]), np.uint8)[:, :data.shape[1]]
+            if self.watch is not None:
+                self.watch.append((f.t, f.ins.name, a, data.shape[1]))
             want[:, 2] |= touched(a & -64, 64) if max(g.result().stores[0][1].shape[1] for g in full) == 64 else touched(a, data.shape[1])
             if part is not None and data.shape[1] > 4:  # (the address of this one, the 4 bytes of the other)
-                a, data, mask = f.result().raw & ~3, self._word(part, self.place_of(part)), None
+                a, data, mask = (f.result().raw if lines is False else lines) & ~3, self._word(part, self.place_of(part), meets), None
             stores.append((a, data, mask))
         if part is not None:
-            a = self.place_of(part) & ~3
+            a = (self.place_of(part) if lines is False else lines) & ~3
             if self.watch is not None:
                 self.watch.append((part.t, part.ins.name, a, 4))
             if not stores:
                 want[:, 2] |= touched(a, 4)
-                stores.append((a, self._word(part, self.place_of(part)), None))
+                stores.append((a, self._word(part, self.place_of(part), meets), None))
         before = self.banks.stalls.copy()
         turn = self.banks.cycle(want)
         if (waits := self.banks.stalls - before).any():
@@ -842,8 +855,11 @@ class Core:
         met = self.late.get(f.t + PART_AT - LATE_AT)
         return self.part if met is None else met.result().raw
 
-    def _word(self, f: Flight, a: np.ndarray) -> np.ndarray:
-        """The word a part-word store writes: the one it read, with its bytes at the place that the address ``a`` says."""
+    def _word(self, f: Flight, a: np.ndarray, meets: Flight | None) -> np.ndarray:
+        """The word a part-word store writes: the one it read, with its bytes at the place that the address ``a`` says. That of an st.tm in its cycle, which comes the
+        same way, was issued later."""
+        if meets is not None and meets.tile:
+            return meets.result().tile_stores[0][1].view(np.uint8).reshape(-1, 4)
         w, data = f.word.copy(), f.result().stores[0][1]  # ty: ignore[missing-union-attribute]
         k = data.shape[1]
         np.put_along_axis(w, (a & 3 & -k)[:, None] + np.arange(k), data, 1)
@@ -904,7 +920,7 @@ class Core:
         return self
 
     def _lock(self, i: isa.I, t: int) -> None:
-        """A lock instruction changes nothing in the core: it is noted for ``issue_times``."""
+        """A lock instruction changes nothing in the core: it is noted for the lock unit (``linked.advance``, ``issue_times``)."""
         ident = i.ops["id"]
         lock = self._reg(ident) if isinstance(ident, str) else np.full(self.n, ident)
         change, runs = self._reg(str(i.ops["s1"])), self._reg("r26") & 1 if "COND" in i.name else np.ones(self.n, np.uint32)
@@ -913,9 +929,8 @@ class Core:
 
     def issue_times(self, k: int, unit: LockUnit, *, others: Mapping[int, tuple[int, int]] | None = None, limit: int = 1000) -> list[int]:
         """After ``run``: the cycle in which each bundle of data set k is issued, the waits for the locks of ``unit`` and for memory banks
-        included (``locks.issue_times``; shorter than ``issued`` if the core waits for ever). The registers and the memory of this simulator
-        do not depend on it, with two exceptions: a core that never goes on, and a program that has lock instructions and reads the cycle
-        counter: ``clock`` and what ``mov l, cntr`` gives count the waits for memory banks only."""
+        included (``locks.issue_times``; shorter than ``issued`` if the core waits for ever). ``run`` does not know these waits: the registers and the memory do not
+        depend on them, except for a core that never goes on and for what ``mov l, cntr`` reads. ``linked.run`` with ``core.locks`` counts them as the core runs."""
         waits = {b: int(w[k]) for b, w in self.conflicts if w[k]}
         return issue_times(self.issued, self.requests[k], waits, unit, others=others, limit=limit)
 
