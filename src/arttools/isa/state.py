@@ -110,8 +110,18 @@ def window(k: int | np.ndarray) -> int | np.ndarray:
 
 
 def blank(n: int) -> np.ndarray:
-    """States with every register 0."""
+    """States with every register 0 (what a program needs of the control registers is not there: ``reset``)."""
     return np.zeros((n, BLOCK), np.uint8)
+
+
+def reset(n: int) -> np.ndarray:
+    """States of a core out of its reset (``core_reset`` in registers.json): the ``..Sign1`` registers, ``crSCDEn``, ``crMCDEn`` and the float masks hold
+    ones. Compiled programs rely on it: none writes ``..Sign1``. What a reset keeps (data and address registers) is 0."""
+    s = blank(n)
+    for reg in SPECIALS:
+        if (v := REGS[reg].get("core_reset", "kept")) != "kept":
+            put(s, reg, v)
+    return s
 
 
 def randomize(s: np.ndarray, rng: np.random.Generator, *, control: bool = False) -> np.ndarray:

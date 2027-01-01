@@ -5,6 +5,8 @@
     c.run(until=address, limit=100000)    # until the bundle at ``address`` is issued
     c.dm, c.issued, c.stalls              # data memory, bundles issued, cycles waited for memory banks (per data set)
 
+The registers start as a reset of the core leaves them (``isa.state.reset``), or from ``state``.
+
 What it takes from where: bundles from ``isa.decode``, what an instruction computes from the functions of ``machine.OPS``, when it
 reads and writes from ``instructions.json`` (llvm-aie's cycles where nothing was measured), the order of memory accesses
 from ``memory_order.py``, which of two accesses of one cycle goes first from ``arbiter.py``, the program counter from
@@ -44,7 +46,7 @@ import numpy as np
 from numpy.typing import DTypeLike
 
 from .. import isa
-from ..isa.state import BLOCK, OFF, PER_CORE, get, pieces, put
+from ..isa.state import BLOCK, OFF, PER_CORE, get, pieces, put, reset
 from . import integer_formats, tile_access
 from .arbiter import UNIT, Banks, bank, touched
 from .control_flow import ADDRESS, AGU_FILES, AGU_MOVES, AGU_STORES, CONDITIONAL, REGISTER_JUMPS, TAKEN_JUMPS, Sequencer, agu_bus, change_of, jump_taken
@@ -440,7 +442,7 @@ def _address_unit(stack: Flight, access: Flight) -> None:
 
 class Core:
     def __init__(self, program: bytes, dm: np.ndarray, *, state: np.ndarray | None = None, banks: np.ndarray | int = 0, model: Tile | None = None):
-        """banks: the states of the data memory's arbiters at the start ([n, 8] or one for all: 0, 1, 2). model: a ``tile.Tile``."""
+        """state: the registers at the start (None: ``isa.state.reset``). banks: the states of the data memory's arbiters at the start ([n, 8] or one for all: 0, 1, 2). model: a ``tile.Tile``."""
         if "VADD_8" not in OPS:  # (``control_flow.py`` registers a few of its own)
             load_all()
         self.program = program
@@ -450,7 +452,7 @@ class Core:
         if model is not None:
             own, self.dm, self.mask = self.dm, np.zeros((self.n, 0x40000), np.uint8), 0x3FFFF
             self.dm[:, :own.shape[1]] = own
-        self.s = np.zeros((self.n, BLOCK), np.uint8) if state is None else state.copy()
+        self.s = reset(self.n) if state is None else state.copy()
         self.sp = np.full(self.n, DM, np.int64)
         self.time = 0
         self.halt: int | None = None  # the time of the last bundle after a done
